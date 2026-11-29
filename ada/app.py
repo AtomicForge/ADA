@@ -14,14 +14,16 @@ from ada.render import parse as parse_markdown
 from ada.store import MAX_MEMORY, MAX_MESSAGE, MIN_PASSPHRASE, Store, StoreError  # isort: skip
 from ada.detect import find_ollama, find_searxng  # isort: skip
 from ada.ollama import (DEFAULT_URL, ChatStream, OllamaError, list_models,  # isort: skip
-                        merge_facts, needs_plaintext_warning, propose_memory, validate_url)
+                        merge_facts, needs_plaintext_warning, propose_memory,
+                        MAX_QUOTE, propose_search_terms, quote_message, split_quote, split_terms,
+                        validate_url)
 from ada.searxng import SearxError, build_context, search  # isort: skip
 
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 APP_ID = "io.github.AtomicForge.Ada"
 MEMORY_HEADER = ("Known facts about the user, reviewed by the user. Use them when they help. "
@@ -108,7 +110,9 @@ def _install_css():
         return
     provider = Gtk.CssProvider()
     provider.load_from_string(
-        ".bubble { background-color: @accent_bg_color; color: @accent_fg_color; border-radius: 18px; padding: 8px 14px; font-weight: bold; }")
+        ".bubble { background-color: @accent_bg_color; color: @accent_fg_color; border-radius: 18px; padding: 8px 14px; font-weight: bold; }"
+        ".bubble .quote { font-weight: normal; opacity: 0.8; padding-left: 8px; "
+        "border-left: 3px solid alpha(@accent_fg_color, 0.5); }")
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     _css_ready = True
@@ -132,6 +136,7 @@ class ChatPage(Gtk.Box):
         self._answer = []
         self._answer_len, self._too_long = 0, False
         self._last_model, self._last_text = None, ""
+        self._quote_text = ""  # a quoted part of an answer, sent with the next message
         _install_css()
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                             margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
@@ -167,7 +172,8 @@ class ChatPage(Gtk.Box):
         self._length.connect("notify::selected", self._on_length)  # after the start value is set
         row.append(self._length)
         self._search = Gtk.CheckButton(label="Web search",
-                                       tooltip_text="Applies to all messages until you turn it off")
+                                       tooltip_text="The model proposes short search terms, you confirm them. "
+                                                    "Applies to all messages until you turn it off")
         row.append(self._search)
         self._entry = Gtk.Entry(hexpand=True, placeholder_text="Message")
         self._entry.connect("activate", self._send)
@@ -175,6 +181,17 @@ class ChatPage(Gtk.Box):
         self._button = Gtk.Button(label="Send", css_classes=["suggested-action"])
         self._button.connect("clicked", self._on_button)
         row.append(self._button)
+        self._quote_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=3, margin_top=8, margin_bottom=8,
+                                      css_classes=["dim-label"])
+        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER, margin_end=6,
+                           css_classes=["flat", "circular"], tooltip_text="Remove the quote")
+        close.connect("clicked", self._clear_quote)
+        self._quote_bar = Gtk.Box(spacing=8, visible=False, css_classes=["card"])
+        self._quote_bar.append(Gtk.Image(icon_name="mail-reply-sender-symbolic", margin_start=12,
+                                         css_classes=["dim-label"]))
+        self._quote_bar.append(self._quote_label)
+        self._quote_bar.append(close)
+        self.append(self._quote_bar)
         self.append(row)
         self._search.set_sensitive(bool(self._searx_url()))
         self._search.set_active(self._searx_url() != "" and self._setting("web_search") == "1")
@@ -240,7 +257,8 @@ class ChatPage(Gtk.Box):
         """The owner's own messages in this chat (never model answers)."""
         if self._chat_id is None:
             return []
-        return [m["content"] for m in self._store.get_messages(self._chat_id) if m["role"] == "user"]
+        return [split_quote(m["content"])[1] for m in self._store.get_messages(self._chat_id)
+                if m["role"] == "user"]
 
     def model(self):
         item = self._dropdown.get_selected_item()
@@ -295,10 +313,15 @@ class ChatPage(Gtk.Box):
 
     def _add_question(self, text):
         """The owner's message in a round bubble. A Label shows plain text only."""
-        label = Gtk.Label(label=text, use_markup=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                          xalign=0, selectable=True, max_width_chars=60)
+        quote, own = split_quote(text)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        if quote:  # a quoted part of an answer: dimmed, at most 3 lines
+            inner.append(Gtk.Label(label=quote, use_markup=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                   xalign=0, lines=3, ellipsize=3, max_width_chars=60, css_classes=["quote"]))
+        inner.append(Gtk.Label(label=own, use_markup=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                               xalign=0, selectable=True, max_width_chars=60))
         bubble = Gtk.Box(halign=Gtk.Align.END, css_classes=["bubble"])
-        bubble.append(label)
+        bubble.append(inner)
         self._box.append(bubble)
         return bubble
 
@@ -308,6 +331,7 @@ class ChatPage(Gtk.Box):
                             wrap_mode=Gtk.WrapMode.WORD_CHAR, css_classes=["chat"])
         self._view, self._buffer = view, view.get_buffer()
         _make_tags(self._buffer)
+        self._attach_quote(view)
         self._box.append(view)
         if text:
             self._show_rich(text)
@@ -330,6 +354,34 @@ class ChatPage(Gtk.Box):
     def _uncopy(button):
         button.set_icon_name("edit-copy-symbolic")
         return False  # run only once
+
+    def _attach_quote(self, view):
+        """Right-click on selected text in an answer: "Quote" in the context menu."""
+        buffer = view.get_buffer()
+        action = Gio.SimpleAction.new("quote", None)
+        action.set_enabled(False)
+        action.connect("activate", self._quote, buffer)
+        buffer.connect("notify::has-selection", lambda b, _p: action.set_enabled(b.get_has_selection()))
+        group = Gio.SimpleActionGroup()
+        group.add_action(action)
+        view.insert_action_group("answer", group)
+        menu = Gio.Menu()
+        menu.append("Quote", "answer.quote")
+        view.set_extra_menu(menu)
+
+    def _quote(self, _action, _param, buffer):
+        bounds = buffer.get_selection_bounds()
+        text = buffer.get_text(*bounds, False).strip()[:MAX_QUOTE] if bounds else ""
+        if not text:
+            return
+        self._quote_text = text
+        self._quote_label.set_text("\u201c" + " ".join(text.split()) + "\u201d")
+        self._quote_bar.set_visible(True)
+        self.focus_input()
+
+    def _clear_quote(self, *_):
+        self._quote_text = ""
+        self._quote_bar.set_visible(False)
 
     def _scroll_to(self, widget):
         ok, rect = widget.compute_bounds(self._box)
@@ -358,13 +410,14 @@ class ChatPage(Gtk.Box):
             self._status.set_text("No model available. Is Ollama running?")
             return
         model = item.get_string()
+        typed, text = text, quote_message(self._quote_text, text)  # typed: only what you wrote
         try:
             if self._incognito:  # nothing is stored, the memory is not used
                 self._history.append({"role": "user", "content": text})
                 messages = list(self._history)
             else:
                 if self._chat_id is None:
-                    self._chat_id = self._store.create_chat(text[:40], model)
+                    self._chat_id = self._store.create_chat(" ".join(typed.split())[:40], model)
                 self._store.add_message(self._chat_id, "user", text)
                 messages = self._store.get_messages(self._chat_id)
                 memory = self._store.get_memory().strip()
@@ -379,31 +432,87 @@ class ChatPage(Gtk.Box):
         self._on_change()
         self._status.set_text("")
         self._entry.set_text("")
+        self._clear_quote()
         self._entry.set_sensitive(False)
         self._button.set_label("Stop")
         self._answer = []
         self._answer_len, self._too_long = 0, False
-        self._last_model, self._last_text = model, text
+        self._last_model, self._last_text = model, typed  # the memory only learns from your own words
         self._busy, self._stopped = True, False
         bubble = self._add_question(text)
         self._add_answer()
         GLib.timeout_add(100, self._scroll_to, bubble)  # once: your question at the top
-        query = text if self._search.get_active() else ""
-        self._info.set_text("Searching the web …" if query else self._WAITING)
-        threading.Thread(target=self._prepare, args=(model, messages, query, self._searx_url()),
+        searx_url = self._searx_url() if self._search.get_active() else ""
+        self._info.set_text("Preparing the web search …" if searx_url else self._WAITING)
+        threading.Thread(target=self._prepare, args=(self.url(), model, messages, text, searx_url),
                          daemon=True).start()
 
-    def _prepare(self, model, messages, query, searx_url):
-        """Background thread: search first (if asked), because ChatStream builds
-        its request when it is created."""
-        note = ""
-        if query and searx_url:
-            try:  # the results are untrusted: marked data, added to the sent copy only
-                context = build_context(search(searx_url, query))
+    def _track(self, stream):
+        self._stream = stream  # Stop can end the search-term proposal too
+
+    def _prepare(self, url, model, messages, text, searx_url):
+        """Background thread. With web search on, the local model first proposes a few
+        SHORT search terms from this one message; the owner confirms them (_ask_terms);
+        only the terms go to SearXNG, never the message. If the proposal fails, nothing
+        is searched. ChatStream builds its request when it is created, so the search
+        has to finish before _begin."""
+        note, terms = "", []
+        if searx_url:
+            try:
+                terms = propose_search_terms(url, model, text, on_stream=self._track)
+            except OllamaError as exc:
+                note = "Web search skipped: " + str(exc)
+            else:
+                if not terms:
+                    note = "Web search skipped: the model found nothing to look up."
+        if terms:
+            GLib.idle_add(self._ask_terms, model, messages, terms, searx_url)
+        else:
+            GLib.idle_add(self._begin, model, messages, note)
+
+    def _ask_terms(self, model, messages, terms, searx_url):
+        if self._stopped:  # Stop was pressed while the model prepared the search
+            self._begin(model, messages, "")
+            return
+        entry = Gtk.Entry(text="; ".join(terms), width_chars=36)
+        dialog = Adw.AlertDialog(heading="Search the web?",
+                                 body="Only these terms are sent to your SearXNG, not your message. "
+                                      "You can change them; separate them with ;")
+        dialog.set_extra_child(entry)
+        dialog.add_response("skip", "Skip")
+        dialog.add_response("search", "Search")
+        dialog.set_response_appearance("search", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("search")
+        dialog.set_close_response("skip")
+        dialog.connect("response", self._terms_answer, entry, model, messages, searx_url)
+        dialog.present(self)
+
+    def _terms_answer(self, _dialog, response, entry, model, messages, searx_url):
+        terms = split_terms(entry.get_text()) if response == "search" else []
+        if not terms or self._stopped:
+            self._begin(model, messages, "")
+            return
+        self._info.set_text("Searching the web …")
+        threading.Thread(target=self._search_then_begin, args=(model, messages, terms, searx_url),
+                         daemon=True).start()
+
+    def _search_then_begin(self, model, messages, terms, searx_url):
+        """Background thread: ask SearXNG for each confirmed term. The results are
+        untrusted: marked data, added to the sent copy only."""
+        results, urls, note = [], set(), ""
+        for term in terms:
+            if self._stopped:
+                break
+            try:
+                found = search(searx_url, term)
             except SearxError as exc:
-                context, note = "", str(exc)
-            if context:
-                messages = messages[:-1] + [dict(messages[-1], content=messages[-1]["content"] + "\n\n" + context)]
+                note = str(exc)
+                break
+            results += [r for r in found if r.url not in urls]
+            urls.update(r.url for r in found)
+        context = build_context(results)
+        if context:
+            messages = messages[:-1] + [dict(messages[-1], content=messages[-1]["content"] + "\n\n" + context)]
         GLib.idle_add(self._begin, model, messages, note)
 
     _WAITING = "Waiting for the model … (it is loaded on first use)"
@@ -551,11 +660,11 @@ class MemoryDialog(Adw.Dialog):
             return
         self._suggest.set_sensitive(False)
         self._status.set_text("The model is reading your messages …")
-        threading.Thread(target=self._propose, args=(model, texts), daemon=True).start()
+        threading.Thread(target=self._propose, args=(self._chat.url(), model, texts), daemon=True).start()
 
-    def _propose(self, model, texts):
+    def _propose(self, url, model, texts):
         try:
-            facts, error = propose_memory(self._chat.url(), model, texts), ""
+            facts, error = propose_memory(url, model, texts), ""
         except OllamaError as exc:
             facts, error = [], str(exc)
         GLib.idle_add(self._proposed, facts, error)
@@ -721,7 +830,7 @@ class Window(Adw.ApplicationWindow):
             return
         for chat_id, title, model, _updated in chats:
             row = Gtk.Box(spacing=6)
-            row.append(Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=3))  # 3 = end
+            row.append(Gtk.Label(label=" ".join(title.split()), xalign=0, hexpand=True, ellipsize=3))  # 3 = end
             pencil = Gtk.Button(icon_name="document-edit-symbolic", css_classes=["flat"], tooltip_text="Rename")
             pencil.connect("clicked", self._ask_rename, chat_id, title)
             row.append(pencil)
