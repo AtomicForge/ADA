@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from ada import ollama
-from ada.ollama import (MAX_PROPOSAL_INPUT, MAX_TERM_CHARS, OllamaError, parse_terms,
+from ada.ollama import (MAX_PROPOSAL_INPUT, MAX_TERM_CHARS, MAX_TERM_WORDS, OllamaError, parse_terms,
                         propose_search_terms, split_terms)
 
 
@@ -16,7 +16,7 @@ class FakeStream:
     answer = "- Kuenstler Beispiel\n"
     fail = False
 
-    def __init__(self, base_url, model, messages, idle_timeout=60.0):
+    def __init__(self, base_url, model, messages, idle_timeout=60.0, first_token_timeout=None):
         FakeStream.sent = messages
         FakeStream.created += 1
 
@@ -45,6 +45,13 @@ class ParseTermsTests(unittest.TestCase):
 
     def test_dedupe_ignores_case(self):
         self.assertEqual(parse_terms("- Foo\n- foo\n- Bar\n"), ["Foo", "Bar"])
+
+    def test_too_many_words_dropped(self):
+        long_term = " ".join(["w"] * (MAX_TERM_WORDS + 1))
+        self.assertEqual(parse_terms(f"- {long_term}\n- ok\n"), ["ok"])
+
+    def test_semicolon_inside_a_term_is_removed(self):
+        self.assertEqual(parse_terms("- alpha; beta\n"), ["alpha beta"])
 
     def test_none_gives_empty(self):
         self.assertEqual(parse_terms("NONE"), [])
@@ -99,6 +106,17 @@ class ProposeTests(unittest.TestCase):
     def test_empty_text_creates_no_stream(self):
         self.assertEqual(self.run_propose("   "), [])
         self.assertEqual(FakeStream.created, 0)
+
+    def test_term_equal_to_the_message_is_dropped(self):
+        FakeStream.answer = "- Hello there\n- Kuenstler Beispiel\n"
+        self.assertEqual(self.run_propose("hello there"), ["Kuenstler Beispiel"])
+
+    def test_stream_is_handed_to_the_caller(self):
+        seen = []
+        with mock.patch.object(ollama, "ChatStream", FakeStream):
+            propose_search_terms("http://127.0.0.1:1", "m", "hi", on_stream=seen.append)
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], FakeStream)
 
     def test_long_answer_is_limited(self):
         FakeStream.answer = "- a1\n- b2\n- c3\n" + "z" * 5000

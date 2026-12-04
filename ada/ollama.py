@@ -20,6 +20,7 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 # A streamed chat: how long we wait for the next piece. Ollama may need a while
 # to load a model before the first word comes.
 STREAM_IDLE_TIMEOUT = 120.0
+FIRST_TOKEN_TIMEOUT = 600.0  # loading a big model and reading a long chat can take minutes
 MAX_LINE_BYTES = 1024 * 1024
 MAX_STREAM_BYTES = 16 * 1024 * 1024
 _ROLES = ("system", "user", "assistant")
@@ -260,13 +261,15 @@ class ChatStream:
     """
 
     def __init__(self, base_url, model, messages,
-                 idle_timeout=STREAM_IDLE_TIMEOUT, connect_timeout=DEFAULT_TIMEOUT):
+                 idle_timeout=STREAM_IDLE_TIMEOUT, connect_timeout=DEFAULT_TIMEOUT,
+                 first_token_timeout=None):
         self._parts = urllib.parse.urlsplit(validate_url(base_url))
         self._body = json.dumps(
             {"model": model, "messages": _clean_chat_input(model, messages),
              "stream": True}
         ).encode("utf-8")
         self._idle_timeout = idle_timeout
+        self._first_token_timeout = first_token_timeout or idle_timeout  # the wait for the first piece
         self._connect_timeout = connect_timeout
         self._cancelled = threading.Event()
         self._conn = None
@@ -304,13 +307,15 @@ class ChatStream:
             conn.connect()
             if self._cancelled.is_set():  # cancel() came while connecting
                 return
-            conn.sock.settimeout(self._idle_timeout)
+            sock = conn.sock  # kept here: http.client may let go of it when the answer starts
+            sock.settimeout(self._first_token_timeout)
             conn.request(
                 "POST", parts.path + "/api/chat", self._body,
                 {"Content-Type": "application/json",
                  "Accept": "application/x-ndjson"},
             )
             response = conn.getresponse()
+            sock.settimeout(self._idle_timeout)  # from now on the pieces must keep coming
             started = True
             if response.status != 200:
                 raise OllamaError(_error_from_body(response.read(4096), response.status))
@@ -532,7 +537,8 @@ def propose_search_terms(base_url, model, text, idle_timeout=STREAM_IDLE_TIMEOUT
         {"role": "system", "content": _TERMS_PROMPT},
         {"role": "user", "content": text[:MAX_PROPOSAL_INPUT]},
     ]
-    stream = ChatStream(base_url, model, messages, idle_timeout=idle_timeout)
+    stream = ChatStream(base_url, model, messages, idle_timeout=idle_timeout,
+                        first_token_timeout=FIRST_TOKEN_TIMEOUT)
     if on_stream:
         on_stream(stream)  # so that the caller can cancel it (Stop)
     answer = ""

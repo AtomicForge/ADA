@@ -2,7 +2,7 @@
 """Quoting part of an answer: the message starts with the quote as "> " lines."""
 import unittest
 
-from ada.ollama import MAX_QUOTE, quote_message, without_quote
+from ada.ollama import MAX_QUOTE, quote_message, split_quote
 
 
 class QuoteMessageTests(unittest.TestCase):
@@ -21,12 +21,12 @@ class QuoteMessageTests(unittest.TestCase):
         self.assertEqual(message, "> " + "y" * MAX_QUOTE + "\n\nx")
 
 
-class WithoutQuoteTests(unittest.TestCase):
+class SplitQuoteTests(unittest.TestCase):
     def test_round_trip(self):
-        self.assertEqual(without_quote(quote_message("a\n\nb", "My question")), "My question")
+        self.assertEqual(split_quote(quote_message("a\n\nb", "My question")), ("a\n\nb", "My question"))
 
     def test_message_without_quote_is_unchanged(self):
-        self.assertEqual(without_quote("Just a question"), "Just a question")
+        self.assertEqual(split_quote("Just a question"), ("", "Just a question"))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import threading
 from ada.render import parse as parse_markdown
 from ada.store import MAX_MEMORY, MAX_MESSAGE, MIN_PASSPHRASE, Store, StoreError  # isort: skip
 from ada.detect import find_ollama, find_searxng  # isort: skip
-from ada.ollama import (DEFAULT_URL, ChatStream, OllamaError, list_models,  # isort: skip
+from ada.ollama import (DEFAULT_URL, FIRST_TOKEN_TIMEOUT, ChatStream, OllamaError, list_models,  # isort: skip
                         merge_facts, needs_plaintext_warning, propose_memory,
                         MAX_QUOTE, propose_search_terms, quote_message, split_quote, split_terms,
                         validate_url)
@@ -116,6 +116,20 @@ def _install_css():
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     _css_ready = True
+
+
+ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
+_zoom_css = None
+
+
+def _apply_zoom(percent):
+    """Text size of the chat (questions and answers): one CSS rule, replaced at run time."""
+    global _zoom_css
+    if _zoom_css is None:
+        _zoom_css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), _zoom_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    _zoom_css.load_from_string(f".chat, .bubble {{ font-size: {percent}%; }}")
 
 
 class ChatPage(Gtk.Box):
@@ -523,7 +537,7 @@ class ChatPage(Gtk.Box):
             self._finished(note)
             return
         try:
-            self._stream = ChatStream(self.url(), model, messages)
+            self._stream = ChatStream(self.url(), model, messages, first_token_timeout=FIRST_TOKEN_TIMEOUT)
         except OllamaError as exc:
             self._finished(str(exc))
             return
@@ -772,20 +786,59 @@ class Window(Adw.ApplicationWindow):
         keys = Gtk.EventControllerKey()  # sees keys that no focused widget used
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
+        wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the chat scrolls
+        wheel.connect("scroll", self._on_wheel)
+        self.add_controller(wheel)
 
     def _on_key(self, _controller, keyval, _code, state):
         if (self._store and self.get_visible_dialog() is None and state & Gdk.ModifierType.CONTROL_MASK
                 and keyval in (Gdk.KEY_s, Gdk.KEY_S)):  # Ctrl+S: show or hide the sidebar
             self._split.set_show_sidebar(not self._split.get_show_sidebar())
             return True
+        if self._store and self.get_visible_dialog() is None and state & Gdk.ModifierType.CONTROL_MASK:
+            step = {Gdk.KEY_plus: 1, Gdk.KEY_equal: 1, Gdk.KEY_KP_Add: 1,
+                    Gdk.KEY_minus: -1, Gdk.KEY_KP_Subtract: -1}.get(keyval)
+            if step:  # Ctrl+plus / Ctrl+minus: the chat text gets bigger or smaller
+                self._set_zoom(self._zoom + step)
+                return True
+            if keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):  # Ctrl+0: normal size
+                self._set_zoom(ZOOM_STEPS.index(100))
+                return True
         blocked = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK
                    | Gdk.ModifierType.META_MASK | Gdk.ModifierType.SUPER_MASK)
         if not self._chat or self.get_visible_dialog() is not None or state & blocked:
             return False
         return self._chat.type_char(Gdk.keyval_to_unicode(keyval))
 
+    def _on_wheel(self, controller, _dx, dy):
+        """Ctrl + mouse wheel: the chat text gets bigger (wheel up) or smaller (wheel down)."""
+        if not (self._store and self.get_visible_dialog() is None
+                and controller.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK):
+            return False  # without Ctrl the chat scrolls as usual
+        self._wheel += dy  # a touchpad sends many small steps: act at a whole one
+        if abs(self._wheel) >= 1:
+            self._set_zoom(self._zoom - (1 if self._wheel > 0 else -1))
+            self._wheel = 0.0
+        return True
+
+    def _set_zoom(self, index):
+        self._zoom = max(0, min(index, len(ZOOM_STEPS) - 1))
+        _apply_zoom(ZOOM_STEPS[self._zoom])
+        try:
+            self._store.set_setting("zoom", str(ZOOM_STEPS[self._zoom]))
+        except StoreError:
+            pass
+
     def _unlocked(self, store):
         self._store = store
+        try:
+            saved = store.get_setting("zoom")
+        except StoreError:
+            saved = ""
+        self._zoom = ZOOM_STEPS.index(int(saved)) if saved in [str(s) for s in ZOOM_STEPS] else ZOOM_STEPS.index(100)
+        _apply_zoom(ZOOM_STEPS[self._zoom])
+        self._wheel = 0.0
         self._split = Adw.OverlaySplitView(show_sidebar=True)
         toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (Ctrl+S)")
         toggle.bind_property("active", self._split, "show-sidebar",
