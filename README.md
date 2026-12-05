@@ -14,12 +14,14 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 
 - Chat with your local Ollama models, streamed live, with a stop button
 - Your messages in speech bubbles, a copy button under every answer, `Ctrl+S` shows or hides the sidebar
+- **Quote** part of an answer: select text, right-click, choose Quote, and your next message starts with it
+- **Text size:** hold `Ctrl` and turn the mouse wheel, or `Ctrl`+`+`, `Ctrl`+`-`, `Ctrl`+`0` (saved)
 - **Answer length:** Compact, Medium or Detailed
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
 - Chat list: new, rename, delete
 - **Encrypted storage** for chats, titles, memory and settings
 - **Memory** across chats: one text you can read and edit, used in every normal chat. ADA adds facts about you automatically from your own messages (can be switched off in Settings)
-- Optional **web search** through your own SearXNG container
+- Optional **web search** through your own SearXNG container: the local model proposes at most 2 short search terms, you check and edit them every time, and only those terms are sent, never your message
 - "Find automatically" for Ollama and SearXNG on localhost
 - Answers are shown with a small, safe Markdown subset (headings, bold, italic, code, lists); links, images and HTML are never interpreted
 - Small codebase, one third-party dependency (`sqlcipher3`)
@@ -67,7 +69,7 @@ The tests for networking, storage and rendering run without a display.
 - A forgotten passphrase cannot be recovered. This is by design.
 - No passphrase change, no export, no automatic lock after inactivity.
 - No file or image upload yet (planned).
-- With web search on, your message is sent to your SearXNG, which forwards it to its search engines. ADA does not show the source URLs under the answer yet.
+- With web search on, the short search terms you confirm are sent to your SearXNG, which forwards them to its search engines, and the engines see your home IP address. Check the terms for personal details before you confirm. The proposal is an extra model call, so the answer starts later. ADA does not show the source URLs under the answer yet.
 - Models can cut an answer when their context window is small. There is no context-size setting yet.
 - Python cannot reliably wipe the passphrase or chat text from memory, so incognito chats are not protected against memory forensics.
 

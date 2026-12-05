@@ -26,14 +26,16 @@ Chats, messages, chat titles, the memory text and settings stay **unreadable whe
 Model answers and web search results are treated as untrusted.
 
 - Answers are shown as styled text only. Links, images and HTML are never interpreted, nothing is clickable and nothing is loaded. The model has no tools and cannot start any action.
+- **Web search sends only search terms you confirmed.** The local model proposes at most 2 short plain-text terms from your newest message, including a quote if you added one (never the earlier chat, the memory or search results). ADA keeps only short, plain lines. You see the terms in a dialog, can edit them, and nothing leaves your computer until you press Search. If the proposal fails or you press Skip, nothing is searched, and your message is never used as a fallback.
 - Web search results are cut to a fixed size, marked as untrusted data in the prompt, used for one answer, not stored, and never given to the memory function.
+- Text you quote from an answer goes into your next message like your own text. It is not used for the automatic memory, the memory suggestions or the chat title, but the search-term proposal sees it as part of your message.
 - The automatic memory uses **only your own messages**. It adds at most 5 short lines per answer, never edits or deletes existing text, has a size limit and shows what it added. You can edit everything in the Memory dialog or switch the automatic update off in Settings.
 
 ## Network
 
 - ADA connects only to the Ollama and SearXNG addresses you configured, plus fixed localhost addresses when you press "Find automatically". There are no redirects, no proxy from the environment and no other connections.
 - ADA warns when an address is plain `http://` and not on localhost or a private network.
-- With web search on, your message goes to your SearXNG, which forwards it to its search engines.
+- With web search on, only the search terms you confirmed go to your SearXNG, which forwards them to its search engines. The engines see the IP address of the machine that runs SearXNG. Your message is not sent.
 
 ## Flatpak permissions
 
