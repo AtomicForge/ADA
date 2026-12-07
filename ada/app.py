@@ -15,7 +15,7 @@ from ada.store import MAX_MEMORY, MAX_MESSAGE, MIN_PASSPHRASE, Store, StoreError
 from ada.detect import find_ollama, find_searxng  # isort: skip
 from ada.ollama import (DEFAULT_URL, FIRST_TOKEN_TIMEOUT, ChatStream, OllamaError, list_models,  # isort: skip
                         merge_facts, needs_plaintext_warning, propose_memory,
-                        MAX_QUOTE, propose_search_terms, quote_message, split_quote, split_terms,
+                        MAX_QUOTE, date_note, propose_search_terms, quote_message, split_quote, split_terms,
                         validate_url)
 from ada.searxng import SearxError, build_context, search  # isort: skip
 
@@ -443,6 +443,7 @@ class ChatPage(Gtk.Box):
         hint = LENGTH_HINTS[self._length.get_selected()]
         if hint:  # sent with this request only, never stored
             messages = [{"role": "system", "content": hint}] + messages
+        messages = [{"role": "system", "content": date_note()}] + messages  # the clock, never stored
         self._on_change()
         self._status.set_text("")
         self._entry.set_text("")

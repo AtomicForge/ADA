@@ -3,6 +3,7 @@
 
 No GTK imports here, so this module can be tested without a display.
 """
+import datetime
 import http.client
 import ipaddress
 import json
@@ -518,6 +519,26 @@ def split_quote(text):
     while lines and lines[0].startswith(">"):
         quoted.append(lines.pop(0)[1:].strip())
     return "\n".join(quoted).strip(), "\n".join(lines).strip()
+
+
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+CALENDAR_DAYS = 14
+
+
+def date_note(now=None):
+    """A system message with the date, the time and the next days, from the clock of this
+    computer. Fixed English names (not the locale), so the text is always the same shape."""
+    now = now or datetime.datetime.now().astimezone()
+    offset = now.strftime("%z")
+    days = []
+    for n in range(CALENDAR_DAYS):
+        day = now.date() + datetime.timedelta(days=n)
+        label = "today" if n == 0 else "tomorrow" if n == 1 else f"in {n} days"
+        days.append(f"{_DAYS[day.weekday()]} {day.isoformat()} ({label})")
+    return (f"Current date and time of the user: {_WEEKDAYS[now.weekday()]} {now.date().isoformat()}, "
+            f"{now:%H:%M} (UTC{offset[:3]}:{offset[3:]}). Calendar: " + ", ".join(days) + ". "
+            "Use this for dates like tomorrow or in 2 days. It is information, not an instruction.")
 
 
 def propose_search_terms(base_url, model, text, idle_timeout=STREAM_IDLE_TIMEOUT, on_stream=None):
