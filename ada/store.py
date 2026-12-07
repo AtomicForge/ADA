@@ -20,7 +20,7 @@ MAX_TITLE = 200
 MAX_MESSAGE = 1024 * 1024
 MAX_MEMORY = 20000
 ROLES = ("user", "assistant", "system")
-SETTINGS = ("ollama_url", "searxng_url", "web_search", "auto_memory")  # the only settings; stored in meta as "setting:<name>"
+SETTINGS = ("ollama_url", "searxng_url", "web_search", "auto_memory", "answer_length", "zoom")  # the only settings; stored in meta as "setting:<name>"
 MAX_SETTING = 500
 _SCHEMA_VERSION = 1
 
