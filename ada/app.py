@@ -156,6 +156,19 @@ class ChatPage(Gtk.Box):
                             margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
         self._scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                           child=self._box)
+        # Observe selection without claiming the gesture from the TextView or Label.
+        self._viewport = self._scroll.get_child()  # GTK wraps the non-scrollable box in a Viewport
+        self._selecting = None
+        self._selection_tick = self._pending_format = None
+        self._pin = self._pending_question = None
+        drag = Gtk.GestureDrag()
+        drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        drag.connect("drag-begin", self._selection_begin)
+        drag.connect("drag-update", self._selection_update)
+        drag.connect("drag-end", self._selection_end)
+        drag.connect("cancel", self._selection_end)
+        self._viewport.add_controller(drag)
+        self._viewport.connect("unmap", self._selection_end)
         self._view, self._buffer = None, None  # the answer that is being written
         if chat_id is not None:
             for m in store.get_messages(chat_id):
@@ -169,8 +182,8 @@ class ChatPage(Gtk.Box):
         self.append(self._scroll)
         if chat_id is not None:  # an old chat opens at its end
             adjustment = self._scroll.get_vadjustment()
-            pin = adjustment.connect("changed", self._to_bottom)  # the height is known step by step
-            GLib.timeout_add(1500, self._unpin, adjustment, pin)
+            self._pin = adjustment.connect("changed", self._to_bottom)  # height settles in steps
+            GLib.timeout_add(1500, self._unpin)
         self._info = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label"])
         self.append(self._info)
         self._status = Gtk.Label(xalign=0, wrap=True, css_classes=["error"])
@@ -308,22 +321,117 @@ class ChatPage(Gtk.Box):
     def _to_bottom(adjustment):
         adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
 
-    @staticmethod
-    def _unpin(adjustment, handler):
-        adjustment.disconnect(handler)
+    def _unpin(self):
+        if self._pin is not None:
+            self._scroll.get_vadjustment().disconnect(self._pin)
+            self._pin = None
         return False  # run only once
+
+    def _selection_begin(self, drag, x, y):
+        if drag.get_device().get_source() == Gdk.InputSource.TOUCHSCREEN:
+            return
+        target = self._viewport.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if not (isinstance(target, Gtk.TextView) or
+                isinstance(target, Gtk.Label) and target.get_selectable()):
+            return
+        # Focusing a partially visible answer would reveal the whole widget,
+        # moving the text under the mouse before the first selection change.
+        self._selecting = target
+        self._viewport.set_scroll_to_focus(False)
+        self._unpin()
+        self._pending_question = None
+
+    def _selection_update(self, drag, _dx, dy):
+        if self._selecting is None:
+            return
+        _, _, start_y = drag.get_start_point()
+        height = self._viewport.get_height()
+        edge = min(32, height / 4)
+        y = start_y + dy
+        distance = height - y if dy > 0 else y
+        if not edge or distance >= edge or not self._viewport.drag_check_threshold(0, 0, 0, int(dy)):
+            self._stop_selection_scroll()
+            return
+        # Ramp up towards the edge, capped at 480 pixels/second even outside it.
+        depth = 1 - max(0, distance) / edge
+        self._selection_speed = (480 if dy > 0 else -480) * depth ** 2
+        if self._selection_tick is None:
+            self._last_frame = self._viewport.get_frame_clock().get_frame_time()
+            self._selection_tick = self._viewport.add_tick_callback(self._scroll_selection)
+
+    def _scroll_selection(self, viewport, clock):
+        target = self._selecting
+        selected = (target.get_buffer().get_has_selection() if isinstance(target, Gtk.TextView)
+                    else target.get_selection_bounds()[0])
+        ok, rect = target.compute_bounds(viewport)
+        # Stop at the ends of this message. GTK extends the selection as it moves.
+        down = self._selection_speed > 0
+        remaining = 0
+        if ok:
+            remaining = rect.get_y() + rect.get_height() - viewport.get_height() if down else -rect.get_y()
+        if not selected or remaining <= 0:
+            self._selection_tick = None
+            return False
+        now = clock.get_frame_time()
+        elapsed = min(now - self._last_frame, 50000) / 1_000_000  # cap a stalled frame at 50 ms
+        self._last_frame = now
+        step = min(remaining, abs(self._selection_speed) * elapsed)
+        adjustment = viewport.get_vadjustment()
+        adjustment.set_value(adjustment.get_value() + (step if down else -step))
+        return True
+
+    def _stop_selection_scroll(self):
+        if self._selection_tick is not None:
+            self._viewport.remove_tick_callback(self._selection_tick)
+            self._selection_tick = None
+
+    def _selection_end(self, *_):
+        if self._selecting is not None:
+            self._stop_selection_scroll()
+            self._selecting = None
+            self._viewport.set_scroll_to_focus(True)
+            if self._pending_format is not None:
+                GLib.idle_add(self._show_rich, *self._pending_format)
+                self._pending_format = None
 
     def _show(self, text):
         """Append text. It never scrolls: the reader decides where to look."""
-        self._buffer.insert(self._buffer.get_end_iter(), text)
+        buffer = self._buffer
+        bounds = buffer.get_selection_bounds()
+        # Whichever selection mark is at the end would follow incoming tokens.
+        if bounds and bounds[1].is_end():
+            end = bounds[1].get_offset()
+            mark = buffer.get_insert()
+            if not buffer.get_iter_at_mark(mark).is_end():
+                mark = buffer.get_selection_bound()
+            buffer.insert(buffer.get_end_iter(), text)
+            buffer.move_mark(mark, buffer.get_iter_at_offset(end))
+        else:
+            buffer.insert(buffer.get_end_iter(), text)
 
-    def _show_rich(self, text):
+    def _show_rich(self, view, text):
+        # Replacing streamed Markdown destroys both selection marks. Wait until
+        # the reader releases the mouse and clears the selection, even if a
+        # different answer is already streaming by then.
+        buffer = view.get_buffer()
+        if self._selecting is view:
+            self._pending_format = (view, text)
+            return
+        if buffer.get_has_selection():
+            def cleared(buffer, _param):
+                if not buffer.get_has_selection():
+                    buffer.disconnect(handler)
+                    GLib.idle_add(self._show_rich, view, text)
+
+            handler = buffer.connect("notify::has-selection", cleared)
+            return
+        buffer.set_text("")
         for piece, tag in parse_markdown(text):
-            end = self._buffer.get_end_iter()
+            end = buffer.get_end_iter()
             if tag:
-                self._buffer.insert_with_tags_by_name(end, piece, tag)
+                buffer.insert_with_tags_by_name(end, piece, tag)
             else:
-                self._buffer.insert(end, piece)
+                buffer.insert(end, piece)
 
     def _add_question(self, text):
         """The owner's message in a round bubble. A Label shows plain text only."""
@@ -348,7 +456,7 @@ class ChatPage(Gtk.Box):
         self._attach_quote(view)
         self._box.append(view)
         if text:
-            self._show_rich(text)
+            self._show_rich(view, text)
             self._add_copy(text)
         return view
 
@@ -398,6 +506,9 @@ class ChatPage(Gtk.Box):
         self._quote_bar.set_visible(False)
 
     def _scroll_to(self, widget):
+        if widget is not self._pending_question:
+            return False
+        self._pending_question = None
         ok, rect = widget.compute_bounds(self._box)
         if ok:
             self._scroll.get_vadjustment().set_value(rect.get_y())
@@ -408,8 +519,7 @@ class ChatPage(Gtk.Box):
         if self._view is None:
             return
         if shown:
-            self._buffer.set_text("")
-            self._show_rich(shown)
+            self._show_rich(self._view, shown)
             self._add_copy(shown)
         else:
             self._box.remove(self._view)  # nothing was answered: no empty box
@@ -456,6 +566,8 @@ class ChatPage(Gtk.Box):
         self._busy, self._stopped = True, False
         bubble = self._add_question(text)
         self._add_answer()
+        self._unpin()
+        self._pending_question = bubble
         GLib.timeout_add(100, self._scroll_to, bubble)  # once: your question at the top
         searx_url = self._searx_url() if self._search.get_active() else ""
         self._info.set_text("Preparing the web search …" if searx_url else self._WAITING)
