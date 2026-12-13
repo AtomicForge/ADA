@@ -72,6 +72,11 @@ class ParseResultsTests(unittest.TestCase):
     def test_empty_list_is_valid(self):
         self.assertEqual(parse_results(answer()), [])
 
+    def test_bad_address_does_not_abort_the_whole_search(self):
+        raw = answer(item("missing bracket", "https://[::1"), item("port", "https://example.org:abc"),
+                     item("good", "https://example.org"))
+        self.assertEqual([r.title for r in parse_results(raw)], ["good"])
+
     def test_unusable_entries_are_skipped_and_do_not_count(self):
         raw = answer("text", 5, None, {}, {"title": "no url"}, {"url": "https://x.org"},
                      {"title": 5, "url": "https://x.org"}, {"title": "  ", "url": "https://x.org"},

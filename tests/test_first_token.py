@@ -9,19 +9,27 @@ import unittest
 from ada.ollama import ChatStream, OllamaError
 
 
-def serve(delays):
+def serve(delays, early_headers=False):
     """A tiny Ollama: waits delays[0] s, sends one piece, waits delays[1] s, sends the end."""
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            time.sleep(delays[0])
+            if not early_headers:
+                time.sleep(delays[0])
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
-            self.wfile.write(json.dumps({"message": {"content": "hi"}, "done": False}).encode() + b"\n")
-            self.wfile.flush()
-            time.sleep(delays[1])
-            self.wfile.write(json.dumps({"message": {"content": ""}, "done": True}).encode() + b"\n")
+            if early_headers:
+                self.wfile.write(b'{"done":false}\n')
+                self.wfile.flush()
+                time.sleep(delays[0])
+            try:
+                self.wfile.write(json.dumps({"message": {"content": "hi"}, "done": False}).encode() + b"\n")
+                self.wfile.flush()
+                time.sleep(delays[1])
+                self.wfile.write(json.dumps({"message": {"content": ""}, "done": True}).encode() + b"\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client timed out as expected
 
         def log_message(self, *_):
             pass
@@ -37,13 +45,17 @@ def collect(url, **kwargs):
 
 class FirstTokenTests(unittest.TestCase):
     def run_case(self, delays, **kwargs):
-        server, url = serve(delays)
+        server, url = serve(delays, early_headers=kwargs.pop("early_headers", False))
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return collect(url, **kwargs)
 
     def test_slow_first_piece_is_fine_with_the_longer_limit(self):
         self.assertEqual(self.run_case((0.6, 0), idle_timeout=0.3, first_token_timeout=5), "hi")
+
+    def test_headers_and_empty_messages_are_not_a_first_token(self):
+        self.assertEqual(self.run_case((0.6, 0), early_headers=True,
+                                       idle_timeout=0.3, first_token_timeout=5), "hi")
 
     def test_slow_first_piece_times_out_without_it(self):
         with self.assertRaises(OllamaError):

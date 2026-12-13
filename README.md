@@ -6,14 +6,14 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 
 > **Status: experimental, not audited.** Please read [SECURITY.md](SECURITY.md) before you trust it with anything sensitive.
 
-> **AI disclosure.** ADA was written with AI assistance (Anthropic's Claude) and tested by the maintainer, who is not a professional developer. The app icon was created with an AI image tool. Independent review is very welcome.
+> **AI disclosure.** ADA was written with AI assistance (Anthropic's Claude and OpenAI Codex) and tested by the maintainer, who is not a professional developer. The app icon was created with an AI image tool. Independent review is very welcome.
 
 ![ADA](data/icons/io.github.AtomicForge.Ada-256.png)
 
 ## Features
 
 - Chat with your local Ollama models, streamed live, with a stop button
-- Your messages in speech bubbles, a copy button under every answer, `Ctrl+S` shows or hides the sidebar
+- Your messages in speech bubbles, a button to copy each answer as displayed, `Ctrl+S` shows or hides the sidebar
 - **Quote** part of an answer: select text, right-click, choose Quote, and your next message starts with it
 - **Text size:** hold `Ctrl` and turn the mouse wheel, or `Ctrl`+`+`, `Ctrl`+`-`, `Ctrl`+`0` (saved)
 - **Answer length:** Compact, Medium or Detailed
@@ -45,7 +45,14 @@ gpg --show-keys --fingerprint ada.gpg
 
 The fingerprint must be `5E9F 29EB 55AF C45E 9403  D6E0 BCD3 8AF8 6188 E489`.
 
-You need a running Ollama server (default `http://localhost:11434`), for example in Podman. For web search you also need SearXNG with JSON output enabled: in SearXNG's `settings.yml`, add `json` under `search:` → `formats:`.
+You need a running Ollama server (default `http://localhost:11434`) that supports the `:local` model suffix. For web search, enable JSON output in SearXNG by adding `json` under `search:` → `formats:` in `settings.yml`.
+
+### Upgrading to 0.3.3
+
+- Keep your existing database and passphrase. ADA uses the same database format.
+- ADA requests local inference on the configured Ollama server. If a chat's model is missing or cloud-based, choose a local model before sending. If Ollama rejects the `:local` suffix, update Ollama. For an additional safeguard, set [`OLLAMA_NO_CLOUD=1`](https://docs.ollama.com/faq#how-do-i-disable-ollama-cloud-features) on the server and restart it.
+- If you use HTTP over a private network, open **Settings** and save the addresses again. Use HTTPS where possible. ADA requires confirmation before using unencrypted HTTP outside loopback.
+- Changing either service address stops the current response. Sending another message in an existing chat shares its history with the newly selected Ollama server.
 
 The Flatpak has only three permissions: Wayland, network (to reach Ollama and SearXNG) and GPU (`dri`). Your data lives in `~/.var/app/io.github.AtomicForge.Ada/data/ada/`.
 
@@ -70,7 +77,7 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/python -m ada
 ```
 
-The tests for networking, storage and rendering run without a display.
+The tests for networking, storage and rendering run without a display. For the additional GTK tests, run `GDK_BACKEND=wayland .venv/bin/python -m unittest discover -s tests/gtk` in a Wayland session with Python 3.11 or newer. These tests use temporary databases and keep network workers offline.
 
 ## Known limitations
 

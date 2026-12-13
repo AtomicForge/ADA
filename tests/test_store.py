@@ -5,6 +5,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from ada import store
@@ -100,10 +101,10 @@ class OpenTests(Base):
         c.execute("insert into meta values ('schema', '1')")
         c.commit()
         c.close()
-        before = open(self.path, "rb").read()
+        before = Path(self.path).read_bytes()
         with self.assertRaises(StoreError):
             Store(self.path, PASS)
-        self.assertEqual(open(self.path, "rb").read(), before)
+        self.assertEqual(Path(self.path).read_bytes(), before)
 
     def test_missing_chat_tables_are_refused(self):
         import sqlite3
@@ -149,7 +150,7 @@ class OpenTests(Base):
         s.add_message(chat, "user", SECRET)
         s.set_memory(SECRET)
         s.close()
-        raw = open(self.path, "rb").read()
+        raw = Path(self.path).read_bytes()
         self.assertFalse(raw.startswith(b"SQLite format 3"))
         self.assertNotIn(SECRET.encode(), raw)
         self.assertNotIn(b"messages", raw)
@@ -167,7 +168,7 @@ class OpenTests(Base):
                 self.assertNotIn(SECRET.encode(), f.read(), path)
 
     def test_marker_scan_finds_a_leak(self):  # the scan itself can fail
-        open(self.path + "-journal", "wb").write(b"xx " + SECRET.encode())
+        Path(self.path + "-journal").write_bytes(b"xx " + SECRET.encode())
         open(self.path, "wb").close()
         with self.assertRaises(AssertionError):
             self._assert_no_marker()
@@ -284,6 +285,19 @@ class ChatTests(Base):
 
 
 class SettingTests(Base):
+    def test_settings_batch_is_atomic_on_validation_or_database_error(self):
+        s = self.open()
+        s.set_setting("ollama_url", "https://original.example")
+        for invalid in ({"searxng_url": "x" * 501}, {"unknown": "x"}):
+            with self.assertRaises(StoreError):
+                s.set_settings({"ollama_url": "https://changed.example", **invalid})
+            self.assertEqual(s.get_setting("ollama_url"), "https://original.example")
+        s._run("CREATE TRIGGER reject_setting BEFORE INSERT ON meta WHEN NEW.key = 'setting:auto_memory' "
+               "BEGIN SELECT RAISE(ABORT, 'x'); END", write=True)
+        with self.assertRaises(StoreError):
+            s.set_settings({"ollama_url": "https://changed.example", "auto_memory": "0"})
+        self.assertEqual(s.get_setting("ollama_url"), "https://original.example")
+
     def test_default_and_round_trip(self):
         s = self.open()
         self.assertEqual(s.get_setting("ollama_url"), "")

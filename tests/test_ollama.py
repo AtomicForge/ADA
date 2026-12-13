@@ -14,7 +14,7 @@ from unittest import mock
 
 from ada import ollama
 from ada.ollama import OllamaError, list_models, needs_plaintext_warning
-from ada.ollama import parse_models, validate_url
+from ada.ollama import parse_models, requires_https, validate_url
 
 GOOD_BODY = json.dumps(
     {"models": [{"name": "llama3:8b"}, {"name": "mistral:latest"}]}
@@ -88,17 +88,23 @@ class ValidateUrlTests(unittest.TestCase):
 
 
 class PlaintextWarningTests(unittest.TestCase):
-    def test_trusted_addresses_give_no_warning(self):
-        trusted = [
-            "http://localhost:11434", "http://127.0.0.1:11434", "http://127.5.5.5",
-            "http://[::1]:11434", "http://10.1.2.3", "http://172.16.0.1",
+    def test_only_loopback_is_exempt_from_warning(self):
+        for url in ("http://localhost:11434", "http://127.0.0.1:11434", "http://127.5.5.5",
+                    "http://[::1]:11434"):
+            self.assertFalse(needs_plaintext_warning(url))
+            self.assertFalse(requires_https(url))
+
+    def test_private_addresses_require_consent(self):
+        private = [
+            "http://10.1.2.3", "http://172.16.0.1",
             "http://172.31.255.255", "http://192.168.1.5:11434",
             "http://100.64.0.1", "http://100.127.255.255",
             "http://[fd7a:115c:a1e0::1]",
         ]
-        for url in trusted:
+        for url in private:
             with self.subTest(url=url):
-                self.assertFalse(needs_plaintext_warning(url))
+                self.assertTrue(needs_plaintext_warning(url))
+                self.assertFalse(requires_https(url))
 
     def test_other_http_addresses_give_warning(self):
         untrusted = [
@@ -113,6 +119,7 @@ class PlaintextWarningTests(unittest.TestCase):
         for url in untrusted:
             with self.subTest(url=url):
                 self.assertTrue(needs_plaintext_warning(url))
+                self.assertTrue(requires_https(url))
 
     def test_https_never_warns(self):
         for url in ("https://8.8.8.8", "https://ollama.example.com"):
@@ -125,6 +132,20 @@ class PlaintextWarningTests(unittest.TestCase):
 
 
 class ParseModelsTests(unittest.TestCase):
+    def test_remote_aliases_and_cloud_tags_are_excluded(self):
+        models = [{"name": "local:8b"}, {"name": "remote", "remote_host": "https://example.org"},
+                  {"name": "alias", "remote_model": "something"}, {"name": "alias"},
+                  {"name": "other:cloud"}, {"name": "other:8b-CLOUD"}, {"name": "a: cloud"}]
+        self.assertEqual(parse_models(json.dumps({"models": models}).encode()), ["local:8b"])
+
+    def test_only_explicit_local_inference_is_requested(self):
+        for name in ("local:8b", "local:8b:local"):
+            stream = ollama.ChatStream(ollama.DEFAULT_URL, name, [{"role": "user", "content": "hi"}])
+            self.assertEqual(json.loads(stream._body)["model"], "local:8b:local")
+        for name in ("m:cloud", "m:8b-cloud", "m:cloud:local", "m:CLOUD "):
+            with self.assertRaises(OllamaError):
+                ollama.ChatStream(ollama.DEFAULT_URL, name, [{"role": "user", "content": "hi"}])
+
     def test_names_are_sorted_and_deduplicated(self):
         raw = json.dumps(
             {"models": [{"name": "b"}, {"name": "a"}, {"name": "b"}]}

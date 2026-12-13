@@ -63,7 +63,11 @@ def _plain_http_url(url):
         return False
     if any(c in url for c in " <>\"'"):
         return False
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        _ = parts.port  # also reject malformed ports
+    except ValueError:
+        return False
     return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
@@ -144,6 +148,6 @@ def search(base_url, query, timeout=DEFAULT_TIMEOUT):
         if isinstance(exc.reason, TimeoutError):
             raise SearxError(_MSG_TIMEOUT) from exc
         raise SearxError(_MSG_UNREACHABLE) from exc
-    except (http.client.HTTPException, OSError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         raise SearxError(_MSG_BROKEN) from exc
     return parse_results(raw)

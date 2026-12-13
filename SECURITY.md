@@ -26,16 +26,19 @@ Chats, messages, chat titles, the memory text and settings stay **unreadable whe
 Model answers and web search results are treated as untrusted.
 
 - Answers are shown as styled text only. Links, images and HTML are never interpreted, nothing is clickable and nothing is loaded. The model has no tools and cannot start any action.
-- **Web search sends only search terms you confirmed.** The local model proposes at most 2 short plain-text terms from your newest message, including a quote if you added one (never the earlier chat, the memory or search results). ADA keeps only short, plain lines. You see the terms in a dialog, can edit them, and nothing leaves your computer until you press Search. If the proposal fails or you press Skip, nothing is searched, and your message is never used as a fallback.
+- **Web search sends only search terms you confirmed to SearXNG.** Before the confirmation dialog, ADA asks your configured Ollama server for up to two short terms from the latest message, including any quote. Check the terms for personal details and edit them before pressing Search. If the proposal fails or you press Skip, ADA skips the search.
 - Web search results are cut to a fixed size, marked as untrusted data in the prompt, used for one answer, not stored, and never given to the memory function.
 - Text you quote from an answer goes into your next message like your own text. It is not used for the automatic memory, the memory suggestions or the chat title, but the search-term proposal sees it as part of your message.
-- The automatic memory uses **only your own messages**. It adds at most 5 short lines per answer, never edits or deletes existing text, has a size limit and shows what it added. You can edit everything in the Memory dialog or switch the automatic update off in Settings.
+- Automatic memory proposals use your latest message and up to 4,000 characters of saved notes to avoid duplicates. ADA can append up to five short lines per answer. Saving a manual edit or disabling automatic updates cancels pending automatic proposals. Deleting a chat leaves previously saved notes in Memory, where you can edit or remove them.
 
 ## Network
 
-- ADA connects only to the Ollama and SearXNG addresses you configured, plus fixed localhost addresses when you press "Find automatically". There are no redirects, no proxy from the environment and no other connections.
-- ADA warns when an address is plain `http://` and not on localhost or a private network.
-- With web search on, only the search terms you confirmed go to your SearXNG, which forwards them to its search engines. The engines see the IP address of the machine that runs SearXNG. Your message is not sent.
+- ADA uses your configured Ollama and SearXNG addresses and ignores redirects and environment proxies. “Find automatically” checks fixed localhost addresses. Its SearXNG check submits the test query `ada`, which the search service can forward to search engines.
+- Only use servers you trust. Your Ollama server receives the chat history and, in normal chats, saved memory. Incognito keeps chat content out of ADA's database and excludes memory. The server still receives the incognito conversation and can log it.
+- ADA filters out models marked as remote or tagged for cloud use. Every inference request includes Ollama's `:local` suffix, including titles, search proposals and memory. This requests inference on the configured server. A third-party server can ignore this request. You can also disable cloud features on Ollama itself with `OLLAMA_NO_CLOUD=1`.
+- ADA allows HTTP on localhost and loopback addresses. For private IPv4, shared address space and IPv6 unique local addresses, each service needs explicit approval for its exact HTTP address. Other addresses require HTTPS. A private IP alone gives no protection against interception.
+- Changing a service address stops the active response and cancels pending automatic tasks. Stop keeps the partial answer already shown. Previously sent data cannot be recalled.
+- SearXNG can forward confirmed search terms to its search engines. The engines see the IP address of the machine that runs SearXNG.
 
 ## Flatpak permissions
 

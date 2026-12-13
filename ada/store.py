@@ -20,7 +20,9 @@ MAX_TITLE = 200
 MAX_MESSAGE = 1024 * 1024
 MAX_MEMORY = 20000
 ROLES = ("user", "assistant", "system")
-SETTINGS = ("ollama_url", "searxng_url", "web_search", "auto_memory", "answer_length", "zoom", "answer_font")  # the only settings; stored in meta as "setting:<name>"
+# Each HTTP approval is bound to the exact address saved with it.
+SETTINGS = ("ollama_url", "searxng_url", "ollama_http_ok", "searxng_http_ok",
+            "web_search", "auto_memory", "answer_length", "zoom", "answer_font")
 MAX_SETTING = 500
 _SCHEMA_VERSION = 1
 
@@ -196,7 +198,14 @@ class Store:
         return row[0] if row else default
 
     def set_setting(self, name, value):
-        if name not in SETTINGS:
+        self.set_settings({name: value})
+
+    def set_settings(self, values):
+        """Validate all settings, then change them in one SQLite statement."""
+        if not values or any(name not in SETTINGS for name in values):
             raise StoreError(_MSG_BAD_DATA)
-        self._run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                  ("setting:" + name, _text(value, MAX_SETTING, empty_ok=True)), write=True)
+        args = []
+        for name, value in values.items():
+            args.extend(("setting:" + name, _text(value, MAX_SETTING, empty_ok=True)))
+        placeholders = ", ".join(["(?, ?)"] * len(values))
+        self._run("INSERT OR REPLACE INTO meta (key, value) VALUES " + placeholders, args, write=True)

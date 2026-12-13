@@ -42,6 +42,11 @@
     <display_length compare="ge">360</display_length>
   </requires>
   <releases>
+    <release version="0.3.3" date="2026-12-13">
+      <description>
+        <p>ADA requests local inference from Ollama and asks before using unencrypted HTTP on a private network. Switching servers or deleting a chat cancels pending work. Copy now uses the displayed text.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-13"/>
     <release version="0.3.1" date="2026-12-07"/>
     <release version="0.3.0" date="2026-12-07"/>

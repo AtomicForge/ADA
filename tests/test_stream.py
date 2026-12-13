@@ -148,7 +148,7 @@ class StreamContentTests(unittest.TestCase):
                 self.assertEqual(path, "/api/chat")
                 self.assertEqual(
                     json.loads(body),
-                    {"model": "m", "messages": MESSAGES, "stream": True},
+                    {"model": "m:local", "messages": MESSAGES, "stream": True},
                 )
 
     def test_path_prefix_is_kept(self):
@@ -231,6 +231,12 @@ class StreamContentTests(unittest.TestCase):
 
 
 class StreamErrorTests(unittest.TestCase):
+    def test_text_must_be_safe_for_gtk_and_the_database(self):
+        for text in ("part\x00rest", "\ud800"):
+            raw = json.dumps({"message": {"content": text}}).encode()
+            with self.assertRaises(OllamaError):
+                ollama._parse_chat_line(raw)
+
     def test_broken_lines_raise_after_the_good_text(self):
         broken = [b"not json\n", b"[1, 2]\n", b'"text"\n', b"\xff\xfe\n",
                   b'{"message": {"content": "x"}\n', b"[" * 100000 + b"\n"]
@@ -409,6 +415,25 @@ class StreamErrorTests(unittest.TestCase):
 
 
 class StreamCancelTests(unittest.TestCase):
+    def test_cancel_during_silence_after_connection_close_header(self):
+        release = threading.Event()
+
+        def behavior(h):
+            start(h, chunked=False)
+            send(h, line("part"), chunked=False)
+            release.wait(4)
+
+        with serve(behavior) as (url, _):
+            stream = stream_of(url)
+            state = run_in_thread(stream)
+            try:
+                self.assertTrue(wait_for(lambda: state.parts))
+                stream.cancel()
+                self.assertTrue(state.ended.wait(1))
+                self.assertIsNone(state.error)
+            finally:
+                release.set()
+
     def test_cancel_stops_a_running_stream_quickly(self):
         for chunked in (True, False):
             with self.subTest(chunked=chunked):
