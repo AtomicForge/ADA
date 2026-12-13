@@ -29,13 +29,21 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 
 ## Install
 
-Download the `.flatpak` file from the [latest release](../../releases/latest), check the SHA-256 sum shown in the release notes, then:
+ADA is not on Flathub: Flathub's policy does not allow code written with AI assistance. ADA is distributed from its own signed Flatpak repository instead. You need Flatpak with the [Flathub](https://flathub.org/setup) remote set up (the GNOME runtime comes from there).
 
 ```
-sha256sum io.github.AtomicForge.Ada-*.flatpak
-flatpak install --user io.github.AtomicForge.Ada-*.flatpak
+flatpak install --user https://atomicforge.github.io/ada-flatpak/ada.flatpakref
 flatpak run io.github.AtomicForge.Ada
 ```
+
+Updates come with `flatpak update`. The repository is signed with a dedicated key, and Flatpak checks every download against it. To compare the key yourself, fetch it and look at its fingerprint:
+
+```
+curl -O https://atomicforge.github.io/ada-flatpak/ada.gpg
+gpg --show-keys --fingerprint ada.gpg
+```
+
+The fingerprint must be `5E9F 29EB 55AF C45E 9403  D6E0 BCD3 8AF8 6188 E489`.
 
 You need a running Ollama server (default `http://localhost:11434`), for example in Podman. For web search you also need SearXNG with JSON output enabled: in SearXNG's `settings.yml`, add `json` under `search:` → `formats:`.
 
