@@ -15,7 +15,8 @@ from ada.store import MAX_MEMORY, MAX_MESSAGE, MIN_PASSPHRASE, Store, StoreError
 from ada.detect import find_ollama, find_searxng  # isort: skip
 from ada.ollama import (DEFAULT_URL, FIRST_TOKEN_TIMEOUT, ChatStream, OllamaError, list_models,  # isort: skip
                         merge_facts, needs_plaintext_warning, propose_memory,
-                        MAX_QUOTE, date_note, propose_search_terms, quote_message, split_quote, split_terms,
+                        MAX_QUOTE, date_note, propose_search_terms, propose_title, quote_message,
+                        split_quote, split_terms,
                         validate_url)
 from ada.searxng import SearxError, build_context, search  # isort: skip
 
@@ -119,17 +120,31 @@ def _install_css():
 
 
 ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
+SERIF_FONTS = '"Noto Serif", "Source Serif 4", "DejaVu Serif", serif'  # free fonts; the first one installed is used
 _zoom_css = None
+_chat_look = {"percent": 100, "serif": False}
 
 
-def _apply_zoom(percent):
-    """Text size of the chat (questions and answers): one CSS rule, replaced at run time."""
+def _set_chat_look(**changes):
+    """Text size of the chat (questions and answers) and font of the answers: CSS replaced at run time."""
     global _zoom_css
+    _chat_look.update(changes)
     if _zoom_css is None:
         _zoom_css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), _zoom_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    _zoom_css.load_from_string(f".chat, .bubble {{ font-size: {percent}%; }}")
+    css = f".chat, .bubble {{ font-size: {_chat_look['percent']}%; }}"
+    if _chat_look["serif"]:
+        css += f".chat {{ font-family: {SERIF_FONTS}; }}"  # answers only; code tags keep their own font
+    _zoom_css.load_from_string(css)
+
+
+def _apply_zoom(percent):
+    _set_chat_look(percent=percent)
+
+
+def _apply_font(serif):
+    _set_chat_look(serif=serif)
 
 
 class ChatPage(Gtk.Box):
@@ -151,6 +166,7 @@ class ChatPage(Gtk.Box):
         self._answer_len, self._too_long = 0, False
         self._last_model, self._last_text = None, ""
         self._quote_text = ""  # a quoted part of an answer, sent with the next message
+        self._auto_title = None  # (title for now, first message) of a new chat until the model named it
         _install_css()
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                             margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
@@ -431,7 +447,9 @@ class ChatPage(Gtk.Box):
                 messages = list(self._history)
             else:
                 if self._chat_id is None:
-                    self._chat_id = self._store.create_chat(" ".join(typed.split())[:40], model)
+                    first_words = " ".join(typed.split())[:40]
+                    self._chat_id = self._store.create_chat(first_words, model)
+                    self._auto_title = (first_words, typed)
                 self._store.add_message(self._chat_id, "user", text)
                 messages = self._store.get_messages(self._chat_id)
                 memory = self._store.get_memory().strip()
@@ -553,6 +571,39 @@ class ChatPage(Gtk.Box):
             error = str(exc)
         GLib.idle_add(self._finished, error)
 
+    def _make_title(self, url, model, text, chat_id, first_words):
+        """Background: the model names the chat from your first message. A failure changes nothing."""
+        try:
+            title = propose_title(url, model, text)
+        except OllamaError:
+            return
+        if title:
+            GLib.idle_add(self._titled, chat_id, first_words, title)
+
+    def _titled(self, chat_id, first_words, title):
+        try:  # only if the title is still the one ADA made: a name you chose stays
+            if any(c[0] == chat_id and c[1] == first_words for c in self._store.list_chats()):
+                self._store.rename_chat(chat_id, title)
+        except StoreError:
+            return
+        self._on_change()
+
+    def _notify(self):
+        """A desktop notification with a fixed text, only when the window is not in front."""
+        window = self.get_root()
+        if window is None or window.is_active():
+            return
+        note = Gio.Notification.new("ADA")
+        note.set_body("The answer is ready.")
+        note.set_default_action("app.show")
+        window.get_application().send_notification("answer-ready", note)
+
+    def to_end(self):
+        adjustment = self._scroll.get_vadjustment()
+        self._to_bottom(adjustment)
+        pin = adjustment.connect("changed", self._to_bottom)  # the layout grows while we scroll
+        GLib.timeout_add(800, self._unpin, adjustment, pin)
+
     def _memory_text(self):
         """Read in the UI thread (the database is used there only) for the proposal call."""
         try:
@@ -607,6 +658,11 @@ class ChatPage(Gtk.Box):
         self._stream = None
         self._busy = False
         self._info.set_text("")
+        if answer and not error and not self._stopped and self._auto_title:
+            first_words, first_message = self._auto_title
+            self._auto_title = None
+            threading.Thread(target=self._make_title, args=(self.url(), self._last_model, first_message,
+                                                            self._chat_id, first_words), daemon=True).start()
         if answer and not self._incognito and not error and not self._stopped and len(self._last_text) >= 20 \
                 and self._setting("auto_memory") != "0":
             threading.Thread(target=self._remember, args=(self.url(), self._last_model, self._last_text,
@@ -615,6 +671,8 @@ class ChatPage(Gtk.Box):
         self._button.set_label("Send")
         self._entry.set_sensitive(True)
         self._entry.grab_focus()
+        if answer and not error and not self._stopped:
+            self._notify()
 
 
 class MemoryDialog(Adw.Dialog):
@@ -704,6 +762,8 @@ class SettingsDialog(Adw.Dialog):
         self._on_saved = on_saved
         self._ollama = Gtk.Entry(text=store.get_setting("ollama_url") or DEFAULT_URL)
         self._searx = Gtk.Entry(text=store.get_setting("searxng_url"), placeholder_text="empty = no web search")
+        self._font = Gtk.DropDown(model=Gtk.StringList.new(["Sans serif", "Serif"]),
+                                  selected=1 if store.get_setting("answer_font") == "serif" else 0)
         self._auto = Gtk.CheckButton(label="Update memory automatically",
                                      active=store.get_setting("auto_memory") != "0")
         self._status = Gtk.Label(xalign=0, wrap=True)
@@ -719,6 +779,8 @@ class SettingsDialog(Adw.Dialog):
         for label, entry in (("Ollama address", self._ollama), ("SearXNG address (web search)", self._searx)):
             box.append(Gtk.Label(label=label, xalign=0))
             box.append(entry)
+        box.append(Gtk.Label(label="Font of the answers", xalign=0))
+        box.append(self._font)
         box.append(self._auto)
         box.append(Gtk.Label(label="The model reads your latest message and remembers facts about you. "
                                    "Messages only go to your own Ollama. Do not tell the model secrets.",
@@ -763,9 +825,11 @@ class SettingsDialog(Adw.Dialog):
             self._store.set_setting("ollama_url", ollama_url)
             self._store.set_setting("searxng_url", searx_url)
             self._store.set_setting("auto_memory", "1" if self._auto.get_active() else "0")
+            self._store.set_setting("answer_font", "serif" if self._font.get_selected() == 1 else "sans")
         except StoreError as exc:
             self._status.set_text(str(exc))
             return
+        _apply_font(self._font.get_selected() == 1)
         self._on_saved()
         self.close()
 
@@ -787,6 +851,10 @@ class Window(Adw.ApplicationWindow):
         keys = Gtk.EventControllerKey()  # sees keys that no focused widget used
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
+        escape = Gtk.EventControllerKey()
+        escape.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the input line can use Esc
+        escape.connect("key-pressed", self._on_escape)
+        self.add_controller(escape)
         wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
         wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the chat scrolls
         wheel.connect("scroll", self._on_wheel)
@@ -811,6 +879,15 @@ class Window(Adw.ApplicationWindow):
         if not self._chat or self.get_visible_dialog() is not None or state & blocked:
             return False
         return self._chat.type_char(Gdk.keyval_to_unicode(keyval))
+
+    def _on_escape(self, _controller, keyval, _code, state):
+        """Esc: jump to the end of the chat."""
+        blocked = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK
+                   | Gdk.ModifierType.META_MASK | Gdk.ModifierType.SUPER_MASK)
+        if keyval != Gdk.KEY_Escape or state & blocked or not self._chat or self.get_visible_dialog() is not None:
+            return False
+        self._chat.to_end()
+        return True
 
     def _on_wheel(self, controller, _dx, dy):
         """Ctrl + mouse wheel: the chat text gets bigger (wheel up) or smaller (wheel down)."""
@@ -839,6 +916,10 @@ class Window(Adw.ApplicationWindow):
             saved = ""
         self._zoom = ZOOM_STEPS.index(int(saved)) if saved in [str(s) for s in ZOOM_STEPS] else ZOOM_STEPS.index(100)
         _apply_zoom(ZOOM_STEPS[self._zoom])
+        try:
+            _apply_font(store.get_setting("answer_font") == "serif")
+        except StoreError:
+            pass
         self._wheel = 0.0
         self._split = Adw.OverlaySplitView(show_sidebar=True)
         toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (Ctrl+S)")
@@ -957,6 +1038,9 @@ class Window(Adw.ApplicationWindow):
 class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
+        show = Gio.SimpleAction.new("show", None)  # clicking the notification brings the window up
+        show.connect("activate", lambda *_: self.props.active_window and self.props.active_window.present())
+        self.add_action(show)
 
     def do_activate(self):
         css = Gtk.CssProvider()
