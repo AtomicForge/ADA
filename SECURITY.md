@@ -29,7 +29,14 @@ Model answers and web search results are treated as untrusted.
 - **Web search sends only search terms you confirmed to SearXNG.** Before the confirmation dialog, ADA asks your configured Ollama server for up to two short terms from the latest message, including any quote. Check the terms for personal details and edit them before pressing Search. If the proposal fails or you press Skip, ADA skips the search.
 - Web search results are cut to a fixed size, marked as untrusted data in the prompt, used for one answer, not stored, and never given to the memory function.
 - Text you quote from an answer goes into your next message like your own text. It is not used for the automatic memory, the memory suggestions or the chat title, but the search-term proposal sees it as part of your message.
-- Automatic memory proposals use your latest message and up to 4,000 characters of saved notes to avoid duplicates. ADA can append up to five short lines per answer. Saving a manual edit or disabling automatic updates cancels pending automatic proposals. Deleting a chat leaves previously saved notes in Memory, where you can edit or remove them.
+
+## Memory and privacy
+
+- The profile, original notes and derived summary use the same SQLCipher database as chats. Deleting a chat leaves saved facts in Memory. Editing Memory does not erase the original chat messages or earlier backups.
+- Normal chat requests include the full profile and active notes, with up to three matching excerpts from older originals. Saved text is passed as user data. Model prompts and validation cannot rule out misinterpretation or prompt injection. Avoid saving secrets and review the contents periodically.
+- Automatic learning runs after a successful normal response. Direct profile changes use the newest text you typed. For some requests that name an existing field, ADA asks the model about that message alone. ADA requires one matching field and the exact new value in your message. Ambiguous or complex existing fields require manual review. Manual suggestions only change the editor draft until you save.
+- Other automatic proposals use your newest message and up to 4,000 characters of ordinary notes to reduce duplicates. ADA can append up to five short lines per answer. Saving a manual edit or disabling automatic updates cancels pending automatic proposals and summaries.
+- Summary requests contain up to 8,000 characters of older ordinary notes, possibly including the previous summary. They exclude the separate profile and chat history. Information you also put in ordinary notes can be included. ADA checks source coverage, numbers, selected units, negations and word overlap. These checks cannot guarantee accuracy. Failed attempts leave the originals intact. Editing summarized source text invalidates the cached summary.
 
 ## Network
 

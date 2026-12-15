@@ -202,3 +202,162 @@ class ChatTests(unittest.TestCase):
             self.assertFalse(self.page.url())
             self.assertFalse(self.page._auto_enabled())
             self.workers.assert_not_called()
+
+    def finish_with(self, turn, reply="Reply", error=""):
+        self.page._piece(turn, reply)
+        self.page._finished(turn, error)
+
+    def test_explicit_update_uses_only_typed_text_and_reaches_next_normal_chat(self):
+        self.db.save_memories(notes="- Other detail", base="Wohnort: Hamburg\nAlter: 24")
+        self.page._quote_text = "Ich bin 99"
+        self.finish_with(self.send("Ich wohne jetzt in Lyon."), "Ich bin 91")
+        self.assertEqual(self.db.get_base_memory(), "Wohnort: Lyon\nAlter: 24")
+        self.finish_with(self.send("Ich bin 25"))
+        self.assertEqual(self.db.get_base_memory(), "Wohnort: Lyon\nAlter: 25")
+        self.assertEqual(self.db.get_memory(), "- Other detail")
+        self.assertFalse(self.page._memory_jobs)
+        self.window._open()
+        self.page = self.window._chat
+        self.page._models_loaded(self.page._load_id, ["local"], "")
+        self.send("Hello")
+        _, messages, text = self.workers.call_args.kwargs["args"]
+        self.assertEqual(text, "Hello")
+        self.assertTrue(any("Wohnort: Lyon" in m["content"] and m["role"] == "user" for m in messages))
+        self.assertNotIn("Hamburg", str(messages))
+        self.assertNotIn("Lyon", str(self.db.get_messages(self.page.chat_id)))
+
+    def test_no_profile_updates_after_stop_error_manual_edit_or_disable(self):
+        self.db.set_base_memory("Age: 20")
+        self.send("I'm 21")
+        self.page.stop()
+        self.finish_with(self.send("I'm 22"), error="cut")
+        self.assertEqual(self.db.get_base_memory(), "Age: 20")
+        turn = self.send("I'm 23")
+        dialog = app.MemoryDialog(self.db, self.page)
+        dialog.present(self.window)
+        dialog._base.set_text("Age: 31")
+        dialog._on_save()
+        self.finish_with(turn)
+        self.db.set_setting("auto_memory", "0")
+        self.finish_with(self.send("I'm 24"))
+        self.assertEqual(self.db.get_base_memory(), "Age: 31")
+
+    def test_incognito_excludes_both_memories_and_never_summarizes(self):
+        self.db.save_memories(base="Age: 21", notes="- Sensitive\n" * 800)
+        before = self.db.get_memories()
+        self.window._open(incognito=True)
+        self.page = self.window._chat
+        self.page._models_loaded(self.page._load_id, ["local"], "")
+        turn = self.send("Ich bin 22")
+        _, messages, _ = self.workers.call_args.kwargs["args"]
+        self.assertNotIn("Sensitive", str(messages))
+        self.assertNotIn("Age: 21", str(messages))
+        self.finish_with(turn)
+        self.page.maybe_summarize()
+        self.assertFalse(self.page._summary_job)
+        self.assertEqual(self.db.get_memories(), before)
+        self.assertEqual(self.page.user_texts(), [])
+
+    def test_manual_profile_suggestions_remain_drafts_and_tab_switch_cancels(self):
+        self.db.save_memories(base="Age: 21", notes="- Other")
+        self.db.set_setting("auto_memory", "0")
+        self.finish_with(self.send("Ich bin 22"))
+        dialog = app.MemoryDialog(self.db, self.page)
+        dialog.present(self.window)
+        dialog._pages.set_visible_child_name("base")
+        dialog._on_suggest()
+        job, texts, profile = self.workers.call_args.kwargs["args"]
+        self.assertTrue(profile)
+        self.assertEqual(texts, ["Ich bin 22"])
+        dialog._pages.set_visible_child_name("notes")
+        self.assertTrue(job.cancelled())
+        dialog._proposed(job, ["Age: 13"], "", True)
+        dialog._pages.set_visible_child_name("base")
+        dialog._on_suggest()
+        dialog._base.set_text("Age: 23")
+        dialog._proposed(dialog._job, ["Age: 22"], "", True)
+        self.assertEqual(dialog._text(dialog._base), "Age: 23")
+        dialog._on_suggest()
+        dialog._proposed(dialog._job, ["Age: 22"], "", True)
+        self.assertEqual(dialog._text(dialog._base), "Age: 22")
+        self.assertEqual(self.db.get_base_memory(), "Age: 21")
+        dialog._on_save()
+        self.assertEqual(self.db.get_base_memory(), "Age: 22")
+        self.assertEqual(self.db.get_memory(), "- Other")
+
+    def test_automatic_summary_excludes_base_and_does_not_replace_originals(self):
+        notes = "- Likes coffee\n" * 600
+        self.db.save_memories(base="Name: Beatriz", notes=notes)
+        self.finish_with(self.send("Hello"))
+        job, source, covered, original = self.workers.call_args.kwargs["args"]
+        self.assertIs(job, self.page._summary_job)
+        self.assertEqual(source, notes[:covered])
+        self.assertNotIn("Beatriz", source)
+        self.workers.reset_mock()
+        self.page.maybe_summarize()
+        self.workers.assert_not_called()
+        self.db.save_memories(base="Name: Ada", notes=notes + "- New")
+        self.page._summarized(job, original, covered, "- Likes coffee\n")
+        current = self.db.get_memories()
+        self.assertEqual(current.notes, notes + "- New")
+        self.assertEqual(current.base, "Name: Ada")
+        self.assertEqual(current.active, "- Likes coffee\n" + notes[covered:] + "- New")
+        dialog = app.MemoryDialog(self.db, self.page)
+        dialog.present(self.window)
+        dialog._pages.set_visible_child_name("summary")
+        self.assertTrue(dialog._discard.get_visible())
+        dialog._on_discard()
+        self.assertTrue(self.db.get_memories().summary)
+        dialog._on_save()
+        self.assertEqual(self.db.get_memories().active, current.notes)
+        self.assertEqual(self.db.get_base_memory(), current.base)
+
+    def test_stale_summary_and_delayed_duplicate_callback_are_ignored(self):
+        notes = "- Long data\n" * 800
+        self.db.set_memory(notes)
+        self.page.maybe_summarize()
+        job, _, covered, original = self.workers.call_args.kwargs["args"]
+        self.db.set_setting("auto_memory", "0")
+        self.page.reload()
+        self.assertTrue(job.cancelled())
+        self.db.set_setting("auto_memory", "1")
+        self.page._models_loaded(self.page._load_id, ["local"], "")
+        self.page.maybe_summarize()
+        new = self.page._summary_job
+        self.page._summarized(job, original, covered, "- Old data\n")
+        self.assertIs(self.page._summary_job, new)
+        self.db.set_memory("- Edited\n")
+        self.page._summarized(new, original, covered, "- Long data\n")
+        self.assertEqual(self.db.get_memories().active, "- Edited\n")
+        self.assertFalse(self.db.get_memories().summary)
+
+    def test_assisted_field_updates_ignore_late_and_unrelated_model_replies(self):
+        self.db.save_memories(base="Arbeitgeber: ACME\nAge: 20", notes="- Private Note")
+        self.finish_with(self.send("Mein neuer Arbeitgeber heißt Innotech."))
+        job, text, known, edit = self.workers.call_args.kwargs["args"]
+        self.assertEqual(text, "Mein neuer Arbeitgeber heißt Innotech.")
+        self.assertEqual(known, "")
+        self.assertIs(job, self.page._profile_job)
+        self.page._remembered(job, ["Arbeitgeber: Innotech"], edit)
+        self.assertEqual(self.db.get_base_memory(), "Arbeitgeber: Innotech\nAge: 20")
+        self.finish_with(self.send("Mein neuer Arbeitgeber heißt Example."))
+        self.assertFalse(self.page._memory_jobs)  # ambiguous, also skip ordinary proposals
+        self.finish_with(self.send("Mein neuer Arbeitgeber heißt Sirius."))
+        job, _, _, edit = self.workers.call_args.kwargs["args"]
+        self.assertIsNotNone(edit)
+        self.page._remembered(job, ["Alter: 60"], edit)
+        self.assertEqual(self.db.get_base_memory(), "Arbeitgeber: Innotech\nAge: 20")
+        self.finish_with(self.send("Mein neuer Arbeitgeber heißt Firma."))
+        job, _, _, edit = self.workers.call_args.kwargs["args"]
+        self.finish_with(self.send("Mein Arbeitgeber ist jetzt Neu."))
+        self.assertTrue(job.cancelled())
+        self.page._remembered(job, ["Arbeitgeber: Firma"], edit)
+        self.assertEqual(self.db.get_base_memory(), "Arbeitgeber: Neu\nAge: 20")
+        self.assertEqual(self.db.get_memory(), "- Private Note")
+
+    def test_ordinary_model_cannot_write_profile_fields(self):
+        self.db.set_base_memory("Wohnort: London")
+        job = self.complete()
+        self.page._remembered(job, ["Location: York", "Age: 60", "Likes coffee"])
+        self.assertEqual(self.db.get_memory(), "- Likes coffee\n")
+        self.assertEqual(self.db.get_base_memory(), "Wohnort: London")

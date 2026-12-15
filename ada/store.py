@@ -5,6 +5,8 @@ No GTK imports here. The whole database file is encrypted with the owner's
 passphrase; no key is ever stored. If SQLCipher is missing we stop: we never
 fall back to a plain, unencrypted SQLite file.
 """
+import hashlib
+import json
 import os
 import threading
 import time
@@ -14,11 +16,13 @@ try:
 except ImportError:  # pragma: no cover
     _db = None
 
+from ada.memory import MAX_BASE, MAX_NOTES, MAX_SUMMARY, Memories
+
 MIN_PASSPHRASE = 12
 MAX_PASSPHRASE = 1000
 MAX_TITLE = 200
 MAX_MESSAGE = 1024 * 1024
-MAX_MEMORY = 20000
+MAX_MEMORY = MAX_NOTES
 ROLES = ("user", "assistant", "system")
 # Each HTTP approval is bound to the exact address saved with it.
 SETTINGS = ("ollama_url", "searxng_url", "ollama_http_ok", "searxng_http_ok",
@@ -68,7 +72,34 @@ def _text(value, limit, empty_ok=False):
     if not isinstance(value, str) or len(value) > limit or "\x00" in value \
             or not (value.strip() or empty_ok):
         raise StoreError(_MSG_BAD_DATA)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise StoreError(_MSG_BAD_DATA) from None
     return value
+
+
+def _valid_summary(summary):
+    return (isinstance(summary, str) and 0 < len(summary) <= MAX_SUMMARY and summary.endswith("\n")
+            and all(line.startswith("- ") and line.isprintable() for line in summary[:-1].split("\n")))
+
+
+def _read_memories(conn):
+    """A single consistent read. A pre-profile database simply has no extra keys."""
+    notes, base, cached = conn.execute(
+        "SELECT text, (SELECT value FROM meta WHERE key='memory:base'), "
+        "(SELECT value FROM meta WHERE key='memory:summary') FROM memory WHERE id=1"
+    ).fetchone()
+    if cached:
+        try:
+            length, digest, summary = json.loads(cached)
+            if (type(length) is int and 0 < length <= len(notes)
+                    and _valid_summary(summary)
+                    and hashlib.sha256(notes[:length].encode()).hexdigest() == digest):
+                return Memories(notes, base or "", summary, length)
+        except (ValueError, TypeError, RecursionError):
+            pass  # damaged or obsolete cache: use the original notes
+    return Memories(notes, base or "")
 
 
 class Store:
@@ -184,12 +215,69 @@ class Store:
         rows, _ = self._run("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))
         return [{"role": r, "content": c} for r, c in rows]
 
+    def get_memories(self):
+        with self._lock:
+            if self._conn is None:
+                raise StoreError(_MSG_CLOSED)
+            try:
+                return _read_memories(self._conn)
+            except _db.Error:
+                raise StoreError(_MSG_BAD_DATA) from None
+
     def get_memory(self):
-        row, _ = self._run("SELECT text FROM memory WHERE id = 1", one=True)
-        return row[0]
+        return self.get_memories().notes
+
+    def get_base_memory(self):
+        return self.get_memories().base
 
     def set_memory(self, text):
-        self._run("UPDATE memory SET text = ? WHERE id = 1", (_text(text, MAX_MEMORY, empty_ok=True),), write=True)
+        self.save_memories(notes=_text(text, MAX_MEMORY, empty_ok=True))
+
+    def set_base_memory(self, text):
+        self.save_memories(base=_text(text, MAX_BASE, empty_ok=True))
+
+    def save_memories(self, *, notes=None, base=None, expected=None, discard_summary=False):
+        """Commit both editor fields together. Reject stale edits instead of overwriting newer facts."""
+        if notes is not None:
+            _text(notes, MAX_MEMORY, empty_ok=True)
+        if base is not None:
+            _text(base, MAX_BASE, empty_ok=True)
+        with self._lock:
+            conn = self._conn
+            if conn is None:
+                raise StoreError(_MSG_CLOSED)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                current = _read_memories(conn)
+                if expected and (current.notes, current.base) != (expected.notes, expected.base):
+                    conn.rollback()
+                    raise StoreError("Memory changed. Reopen Memory before saving your edits.")
+                if notes is not None and notes != current.notes:
+                    conn.execute("UPDATE memory SET text=? WHERE id=1", (notes,))
+                    if not current.covered or not notes.startswith(current.notes[:current.covered]):
+                        discard_summary = True
+                if discard_summary:
+                    conn.execute("DELETE FROM meta WHERE key='memory:summary'")
+                if base is not None and base != current.base:
+                    conn.execute("INSERT OR REPLACE INTO meta VALUES ('memory:base', ?)", (base,))
+                conn.commit()
+            except _db.Error:
+                conn.rollback()
+                raise StoreError(_MSG_BAD_DATA) from None
+
+    def save_summary(self, snapshot, covered, summary):
+        """Only the disposable cache is writable here, never the originals or the profile."""
+        if (not _valid_summary(summary) or type(covered) is not int
+                or not snapshot.covered < covered <= len(snapshot.notes)):
+            raise StoreError(_MSG_BAD_DATA)
+        digest = hashlib.sha256(snapshot.notes[:covered].encode()).hexdigest()
+        value = json.dumps([covered, digest, summary], ensure_ascii=False)
+        # A concurrent edit invalidates the job. Appends after the covered prefix
+        # remain visible verbatim, but can wait until the next turn for compaction.
+        rows, _ = self._run("INSERT OR REPLACE INTO meta(key,value) "
+                            "SELECT 'memory:summary', ? FROM memory WHERE id=1 AND text=? RETURNING key",
+                            (value, snapshot.notes), write=True)
+        return bool(rows)
 
     def get_setting(self, name, default=""):
         if name not in SETTINGS:

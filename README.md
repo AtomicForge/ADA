@@ -20,12 +20,24 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
 - Chat list: new, rename, delete
 - **Encrypted storage** for chats, titles, memory and settings
-- **Memory** across chats: one text you can read and edit, used in every normal chat. ADA adds facts about you automatically from your own messages (can be switched off in Settings)
+- **Memory** across normal chats with an editable profile, original notes and automatic summaries
 - Optional **web search** through your own SearXNG container: the local model proposes at most 2 short search terms, you check and edit them every time, and only those terms are sent, never your message
 - "Find automatically" for Ollama and SearXNG on localhost
 - Answers are shown with a small, safe Markdown subset (headings, bold, italic, code, lists); links, images and HTML are never interpreted
 - Small codebase, one third-party dependency (`sqlcipher3`)
 - English interface only
+
+## Memory
+
+Open **Memory** in the sidebar. Both editable tabs support **Suggest facts** from your messages in the current chat. Review the draft, then press **Save** to apply it.
+
+- **Base Memory** holds up to 4,000 characters about you. ADA includes the full profile in normal chat requests and keeps it out of automatic summaries. Use one field per line, such as `Location: London` or `Alter: 30`. A message like “I now live in Madrid” or “Ich wohne jetzt in Madrid” can replace the existing location. To update a custom field, try “Mein Beruf ist jetzt Arzt” for a line named `Beruf`.
+- **Memory** holds the original notes. Write one fact per line, starting with `- `. With automatic updates enabled, ADA checks for 8,000 characters of active notes after completed turns and after you save changed notes. It asks your selected Ollama model to shorten older lines and keeps at least the last 1,500 characters intact. Subsequent summaries can include the previous summary. The encrypted originals stay editable up to a total of 200,000 characters.
+- **Summary** shows the current shortened text. A summary can miss details. Edit the original notes to correct them, or choose **Discard summary** and **Save** to remove the shortened view. ADA can make a new one on a later turn.
+
+Automatic updates recognize simple statements in English and German. Check the result in **Base Memory** after a change. For other wording, duplicate fields or complex entries, edit the profile directly. Turn off **Update memory automatically** in Settings to stop new automatic notes, profile changes and summaries. Existing memory is still used in normal chats. Incognito chats neither read nor update it.
+
+ADA sends up to 20,000 characters of active ordinary notes to the chat model, plus up to three relevant older excerpts. If the model cannot produce a usable summary or a long entry has no safe boundary, newer notes take priority. You can always inspect the originals in **Memory**. The model's own context window may limit how much it reads.
 
 ## Install
 
