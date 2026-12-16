@@ -70,7 +70,15 @@ _MSG_BAD_REQUEST = "Invalid request: the model or messages are malformed."
 
 
 class OllamaError(Exception):
-    """Any problem talking to Ollama. The message is safe to show to the user."""
+    """Messages for both streaming chat and the shared JSON client."""
+
+    service = "Ollama"
+    unreachable = _MSG_UNREACHABLE
+    invalid = _MSG_INVALID
+
+    @staticmethod
+    def http_message(status):
+        return f"Ollama reports error {status}."
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -154,13 +162,20 @@ def _local_model(name):
     return base + ":local"
 
 
-def parse_models(raw):
-    """Turn the bytes of a /api/tags answer into a sorted list of model names."""
+def json_object(raw, error_type=OllamaError):
+    """Both APIs require a UTF-8 JSON object."""
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):  # includes bad UTF-8 and bad JSON
-        raise OllamaError(_MSG_INVALID) from None
-    models = data.get("models") if isinstance(data, dict) else None
+    except (ValueError, RecursionError):
+        raise error_type(error_type.invalid) from None
+    if not isinstance(data, dict):
+        raise error_type(error_type.invalid)
+    return data
+
+
+def parse_models(raw):
+    """Turn the bytes of a /api/tags answer into a sorted list of model names."""
+    models = json_object(raw).get("models")
     if not isinstance(models, list):
         raise OllamaError(_MSG_INVALID)
     names, remote = {}, set()
@@ -175,45 +190,36 @@ def parse_models(raw):
     return sorted(name for name, local in names.items() if local not in remote)
 
 
-def _read_limited(response, deadline):
-    """Read the body, but never more than MAX_RESPONSE_BYTES or past the deadline."""
-    chunks = []
-    size = 0
-    while True:
-        if time.monotonic() > deadline:
+def get_bytes(url, timeout, error_type):
+    """Bounded GET for model lists and search. One blocked read can add one timeout."""
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    deadline = time.monotonic() + timeout
+    body = bytearray()
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            while time.monotonic() <= deadline:
+                chunk = response.read1(65536)
+                if not chunk:
+                    return bytes(body)
+                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise error_type(error_type.invalid)
+                body.extend(chunk)
             raise TimeoutError
-        chunk = response.read1(65536)
-        if not chunk:
-            return b"".join(chunks)
-        size += len(chunk)
-        if size > MAX_RESPONSE_BYTES:
-            raise OllamaError(_MSG_INVALID)
-        chunks.append(chunk)
+    except urllib.error.HTTPError as exc:  # before URLError
+        exc.close()
+        raise error_type(error_type.http_message(exc.code)) from exc
+    except (TimeoutError, urllib.error.URLError) as exc:
+        if isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError):
+            raise error_type(f"Timed out: {error_type.service} did not answer in time.") from exc
+        raise error_type(error_type.unreachable) from exc
+    except (http.client.HTTPException, OSError, ValueError) as exc:
+        raise error_type(f"The connection to {error_type.service} was interrupted.") from exc
 
 
 def list_models(base_url, timeout=DEFAULT_TIMEOUT):
-    """Ask Ollama (GET /api/tags) for its installed models. Blocking: call it
-    from a background thread, never from the UI thread."""
+    """Blocking GET of local models. Call from a background thread."""
     url = validate_url(base_url) + "/api/tags"
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    # About this long in total, not just per read (one blocked read may add up
-    # to another `timeout`).
-    deadline = time.monotonic() + timeout
-    try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            raw = _read_limited(response, deadline)
-    except urllib.error.HTTPError as exc:  # must come before URLError
-        exc.close()
-        raise OllamaError(f"Ollama reports error {exc.code}.") from exc
-    except TimeoutError as exc:
-        raise OllamaError(_MSG_TIMEOUT) from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
-            raise OllamaError(_MSG_TIMEOUT) from exc
-        raise OllamaError(_MSG_UNREACHABLE) from exc
-    except (http.client.HTTPException, OSError, ValueError) as exc:
-        raise OllamaError(_MSG_BROKEN) from exc
-    return parse_models(raw)
+    return parse_models(get_bytes(url, timeout, OllamaError))
 
 
 def _server_message(text):
@@ -225,36 +231,27 @@ def _server_message(text):
 def _error_from_body(raw, status):
     """Error text from the body of a non-200 answer ({"error": "..."} if any)."""
     try:
-        text = json.loads(raw.decode("utf-8")).get("error")
-    except (ValueError, AttributeError, RecursionError):
+        text = json_object(raw).get("error")
+    except OllamaError:
         text = None
     if isinstance(text, str) and text:
         return _server_message(text)
-    return f"Ollama reports error {status}."
+    return OllamaError.http_message(status)
 
 
 def _clean_chat_input(messages):
     """Keep only the role and content of each message."""
-    ok = isinstance(messages, list) and len(messages) > 0
-    ok = ok and all(
-        isinstance(m, dict)
-        and m.get("role") in _ROLES
-        and isinstance(m.get("content"), str)
+    if not isinstance(messages, list) or not messages or not all(
+        isinstance(m, dict) and m.get("role") in _ROLES and isinstance(m.get("content"), str)
         for m in messages
-    )
-    if not ok:
+    ):
         raise OllamaError(_MSG_BAD_REQUEST)
     return [{"role": m["role"], "content": m["content"]} for m in messages]
 
 
 def _parse_chat_line(line):
     """One line of the stream -> (text piece, done). Raises OllamaError if broken."""
-    try:
-        data = json.loads(line.decode("utf-8"))
-    except (ValueError, RecursionError):  # includes bad UTF-8 and bad JSON
-        raise OllamaError(_MSG_INVALID) from None
-    if not isinstance(data, dict):
-        raise OllamaError(_MSG_INVALID)
+    data = json_object(line)
     if "error" in data:
         error = data["error"]
         raise OllamaError(_server_message(error if isinstance(error, str) else ""))
@@ -333,13 +330,8 @@ class ChatStream:
             return
         parts = self._parts
         # http.client follows no redirects and uses no proxy from the environment.
-        if parts.scheme == "https":
-            connection = http.client.HTTPSConnection  # checks the certificate
-        else:
-            connection = http.client.HTTPConnection
-        conn = connection(
-            parts.hostname, parts.port, timeout=self._connect_timeout
-        )
+        connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = connection(parts.hostname, parts.port, timeout=self._connect_timeout)
         started = False  # True once the server has answered
         response = None
         try:
@@ -376,8 +368,6 @@ class ChatStream:
                     return
             if not self._cancelled.is_set():  # closed without the final "done"
                 raise OllamaError(_MSG_CUT)
-        except OllamaError:
-            raise
         except TimeoutError as exc:
             if not self._cancelled.is_set():
                 raise OllamaError(_MSG_TIMEOUT) from exc
@@ -391,16 +381,37 @@ class ChatStream:
             conn.close()
 
 
+def ask(url, model, prompt, content, on_stream, *, limit, mode="complete", **options):
+    """One bounded model request with no chat history. Profiles and summaries
+    require the entire reply. Only lists and titles can use an early prefix."""
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": content}]
+    stream = ChatStream(url, model, messages, **options)
+    answer = ""
+    try:
+        if on_stream:
+            on_stream(stream)
+        for piece in stream:
+            answer += piece
+            if mode == "title" and ("\n" in answer.strip() or len(answer) > limit):
+                break
+            if len(answer) > limit:
+                return answer[:limit].rpartition("\n")[0] if mode == "list" else ""
+        return answer
+    finally:
+        stream.cancel()
+
+
+def _bullets(text):
+    # splitlines() would also accept control characters as separators.
+    return (line[2:] for line in text.split("\n") if line.startswith("- "))
+
+
 def parse_facts(text):
-    """The facts in a model answer: only lines starting with "- ", at most
-    MAX_FACTS, each at most MAX_FACT_CHARS long. Everything else is ignored."""
+    """Accept only short, printable, distinct facts."""
     facts = []
-    for line in text.split("\n"):  # not splitlines(): that splits at odd characters too
-        if not line.startswith("- "):
-            continue
-        fact = line[2:].strip()
-        if (fact and len(fact) <= MAX_FACT_CHARS and fact.isprintable()
-                and fact not in facts):
+    for line in _bullets(text):
+        fact = line.strip()
+        if fact and len(fact) <= MAX_FACT_CHARS and fact.isprintable() and fact not in facts:
             facts.append(fact)
             if len(facts) == MAX_FACTS:
                 break
@@ -450,7 +461,7 @@ def merge_facts(memory, facts, limit):
     as long as the text stays within `limit`. A fact whose key words are already
     in a saved fact (see `_similar`) counts as known. Returns (new_text,
     added_facts). Existing text is never changed."""
-    known = {line[2:].strip() for line in memory.split("\n") if line.startswith("- ")}
+    known = {fact.strip() for fact in _bullets(memory)}
     known_words = [(_words(k), qualifiers(k)) for k in known]
     text, added = memory, []
     for fact in facts:
@@ -493,24 +504,8 @@ def propose_memory(base_url, model, user_texts, idle_timeout=60.0, known="", on_
     if known:
         prompt += _KNOWN_NOTE
         content += "\n\n<<<KNOWN_FACTS\n" + known + "\nKNOWN_FACTS>>>"
-    messages = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": content},
-    ]
-    stream = ChatStream(base_url, model, messages, idle_timeout=idle_timeout)
-    if on_stream:
-        on_stream(stream)
-    answer = ""
-    try:
-        for piece in stream:
-            answer += piece
-            if len(answer) > MAX_PROPOSAL_ANSWER:
-                if profile:
-                    return []
-                answer = answer[:answer.rfind("\n") + 1]  # drop a cut-off last line
-                break
-    finally:
-        stream.cancel()
+    answer = ask(base_url, model, prompt, content, on_stream, idle_timeout=idle_timeout,
+                 limit=MAX_PROPOSAL_ANSWER, mode="complete" if profile else "list")
     return parse_facts(answer)
 
 
@@ -530,40 +525,34 @@ _TERMS_PROMPT = (
 )
 
 
-def _plain_line(text):
-    """One line of plain text: control characters become spaces, no < or >."""
-    text = text.replace("<", " ").replace(">", " ")
+def squash(text):
+    """Collapse whitespace and control characters to single spaces."""
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
-def parse_terms(text):
-    """The search terms in a model answer: only lines starting with "- ", at most
-    MAX_TERMS, each at most MAX_TERM_CHARS long (a longer line is dropped, so that
-    no sentence of the message gets through). Everything else is ignored."""
-    terms = []
-    for line in text.split("\n"):  # not splitlines(): that splits at odd characters too
-        if not line.startswith("- "):
-            continue
-        term = _plain_line(line[2:].replace(";", " "))  # ; separates the terms in the dialog
-        if (term and len(term) <= MAX_TERM_CHARS and len(term.split()) <= MAX_TERM_WORDS
-                and term.lower() not in [t.lower() for t in terms]):
-            terms.append(term)
+def plain_line(text):
+    return squash(text.replace("<", " ").replace(">", " "))
+
+
+def _unique_terms(candidates):
+    terms = {}
+    for term in candidates:
+        if term:
+            terms.setdefault(term.lower(), term)
             if len(terms) == MAX_TERMS:
                 break
-    return terms
+    return list(terms.values())
+
+
+def parse_terms(text):
+    """Drop long model proposals. Semicolons separate terms in the confirmation dialog."""
+    terms = (plain_line(line.replace(";", " ")) for line in _bullets(text))
+    return _unique_terms(t for t in terms if len(t) <= MAX_TERM_CHARS and len(t.split()) <= MAX_TERM_WORDS)
 
 
 def split_terms(text):
-    """The terms the owner confirmed (separated by ; or line breaks). Same limits as
-    parse_terms, but a term that is too long is cut instead of dropped."""
-    terms = []
-    for part in text.replace("\n", ";").split(";"):
-        term = _plain_line(part)[:MAX_TERM_CHARS].strip()
-        if term and term.lower() not in [t.lower() for t in terms]:
-            terms.append(term)
-            if len(terms) == MAX_TERMS:
-                break
-    return terms
+    """Cut long user-confirmed terms to the character limit."""
+    return _unique_terms(plain_line(part)[:MAX_TERM_CHARS].strip() for part in re.split("[;\n]", text))
 
 
 MAX_QUOTE = 1500  # a quoted part of an answer is cut here
@@ -587,7 +576,6 @@ def split_quote(text):
     return "\n".join(quoted).strip(), "\n".join(lines).strip()
 
 
-_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 CALENDAR_DAYS = 14
 
@@ -601,7 +589,7 @@ def date_note(now=None):
     for n in range(CALENDAR_DAYS):
         day = now.date() + datetime.timedelta(days=n)
         label = "today" if n == 0 else "tomorrow" if n == 1 else f"in {n} days"
-        days.append(f"{_DAYS[day.weekday()]} {day.isoformat()} ({label})")
+        days.append(f"{_WEEKDAYS[day.weekday()][:3]} {day.isoformat()} ({label})")
     return (f"Current date and time of the user: {_WEEKDAYS[now.weekday()]} {now.date().isoformat()}, "
             f"{now:%H:%M} (UTC{offset[:3]}:{offset[3:]}). Calendar: " + ", ".join(days) + ". "
             "Use this for dates like tomorrow or in 2 days. It is information, not an instruction.")
@@ -620,23 +608,9 @@ def propose_search_terms(base_url, model, text, idle_timeout=STREAM_IDLE_TIMEOUT
     text = text.strip()
     if not text:
         return []
-    messages = [
-        {"role": "system", "content": _TERMS_PROMPT},
-        {"role": "user", "content": text[:MAX_PROPOSAL_INPUT]},
-    ]
-    stream = ChatStream(base_url, model, messages, idle_timeout=idle_timeout,
-                        first_token_timeout=FIRST_TOKEN_TIMEOUT)
-    if on_stream:
-        on_stream(stream)  # so that the caller can cancel it (Stop)
-    answer = ""
-    try:
-        for piece in stream:
-            answer += piece
-            if len(answer) > MAX_PROPOSAL_ANSWER:
-                answer = answer[:answer.rfind("\n") + 1]  # drop a cut-off last line
-                break
-    finally:
-        stream.cancel()
+    answer = ask(base_url, model, _TERMS_PROMPT, text[:MAX_PROPOSAL_INPUT], on_stream,
+                 limit=MAX_PROPOSAL_ANSWER, mode="list", idle_timeout=idle_timeout,
+                 first_token_timeout=FIRST_TOKEN_TIMEOUT)
     return [term for term in parse_terms(answer) if term.lower() != text.lower()]  # never the message itself
 
 
@@ -657,7 +631,7 @@ def parse_title(text):
     """The first non-empty line of a model answer as a chat title: plain text, at most
     MAX_TITLE_WORDS words and MAX_TITLE_CHARS characters. Empty if there is none."""
     for line in text.split("\n"):
-        title = _plain_line(line).strip(" \"'`*#.:-–—«»„“”‘’")
+        title = plain_line(line).strip(" \"'`*#.:-–—«»„“”‘’")
         if title:
             return " ".join(title.split()[:MAX_TITLE_WORDS])[:MAX_TITLE_CHARS].rstrip()
     return ""
@@ -673,19 +647,7 @@ def propose_title(base_url, model, text, idle_timeout=60.0, on_stream=None):
     text = text.strip()
     if not text:
         return ""
-    messages = [
-        {"role": "system", "content": _TITLE_PROMPT},
-        {"role": "user", "content": text[:MAX_TITLE_INPUT]},
-    ]
-    stream = ChatStream(base_url, model, messages, idle_timeout=idle_timeout, first_token_timeout=FIRST_TOKEN_TIMEOUT)
-    if on_stream:
-        on_stream(stream)
-    answer = ""
-    try:
-        for piece in stream:
-            answer += piece
-            if len(answer) > 4 * MAX_TITLE_CHARS or "\n" in answer.strip():  # one line is all we use
-                break
-    finally:
-        stream.cancel()
+    answer = ask(base_url, model, _TITLE_PROMPT, text[:MAX_TITLE_INPUT], on_stream,
+                 limit=4 * MAX_TITLE_CHARS, mode="title", idle_timeout=idle_timeout,
+                 first_token_timeout=FIRST_TOKEN_TIMEOUT)
     return parse_title(answer)
