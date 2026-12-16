@@ -6,13 +6,12 @@ removed markers. Links, images and HTML are not interpreted: they stay plain tex
 import re
 
 _INLINE = re.compile(
-    r"\*\*(?!\s)(.+?)(?<!\s)\*\*"                     # **bold**
-    r"|`([^`\n]+)`"                                   # `code`
-    r"|(?<![\w*])\*(?!\s)([^*\n]*?[^*\s])\*(?![\w*])"  # *italic*
+    r"\*\*(?!\s)(?P<bold>.+?)(?<!\s)\*\*"                     # **bold**
+    r"|`(?P<code>[^`\n]+)`"                                   # `code`
+    r"|(?<![\w*])\*(?!\s)(?P<italic>[^*\n]*?[^*\s])\*(?![\w*])"  # *italic*
 )
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _BULLET = re.compile(r"^([ \t]*)[-*+][ \t]+(.*)$")
-_TAGS = ("bold", "italic", "code", "codeblock", "h1", "h2", "h3")
 
 
 def _inline(line):
@@ -20,12 +19,7 @@ def _inline(line):
     for m in _INLINE.finditer(line):
         if m.start() > pos:
             pieces.append((line[pos:m.start()], None))
-        if m.group(1) is not None:
-            pieces.append((m.group(1), "bold"))
-        elif m.group(2) is not None:
-            pieces.append((m.group(2), "code"))
-        else:
-            pieces.append((m.group(3), "italic"))
+        pieces.append((m.group(m.lastgroup), m.lastgroup))
         pos = m.end()
     if pos < len(line):
         pieces.append((line[pos:], None))

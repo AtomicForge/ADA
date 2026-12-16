@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ada/ollama.py. They use only a throw-away server on 127.0.0.1."""
-import http.server
 import json
 import os
-import socket
 import subprocess
 import sys
-import threading
 import time
 import unittest
-from contextlib import contextmanager
 from unittest import mock
 
+from local_http import dead_url, reply, serve
 from ada import ollama
 from ada.ollama import OllamaError, list_models, needs_plaintext_warning
 from ada.ollama import parse_models, requires_https, validate_url
@@ -21,37 +18,8 @@ GOOD_BODY = json.dumps(
 ).encode()
 
 
-class _Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.server.requests.append(self.path)
-        self.server.behavior(self)
-
-    def log_message(self, *args):  # keep test output quiet
-        pass
-
-
-def reply(handler, status=200, body=GOOD_BODY, headers=()):
-    handler.send_response(status)
-    for key, value in headers:
-        handler.send_header(key, value)
-    handler.end_headers()
-    handler.wfile.write(body)
-
-
-@contextmanager
-def serve(behavior):
-    """Run a local test server; yields (base_url, list of requested paths)."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.daemon_threads = True
-    server.requests = []
-    server.behavior = behavior
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", server.requests
-    finally:
-        server.shutdown()
-        server.server_close()
+def success(handler):
+    reply(handler, body=GOOD_BODY)
 
 
 class ValidateUrlTests(unittest.TestCase):
@@ -181,12 +149,12 @@ class ParseModelsTests(unittest.TestCase):
 
 class ListModelsTests(unittest.TestCase):
     def test_success_asks_the_right_path(self):
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             self.assertEqual(list_models(url), ["llama3:8b", "mistral:latest"])
         self.assertEqual(requests, ["/api/tags"])
 
     def test_path_prefix_is_kept(self):
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             list_models(url + "/ollama/")
         self.assertEqual(requests, ["/ollama/api/tags"])
 
@@ -209,7 +177,7 @@ class ListModelsTests(unittest.TestCase):
             if handler.path == "/api/tags":
                 reply(handler, 302, b"", [("Location", "/elsewhere")])
             else:
-                reply(handler)
+                success(handler)
 
         with serve(behavior) as (url, requests):
             with self.assertRaises(OllamaError):
@@ -217,18 +185,14 @@ class ListModelsTests(unittest.TestCase):
         self.assertEqual(requests, ["/api/tags"])
 
     def test_oversized_answer_is_refused(self):
-        with serve(reply) as (url, _):
+        with serve(success) as (url, _):
             with mock.patch.object(ollama, "MAX_RESPONSE_BYTES", 10):
                 with self.assertRaises(OllamaError):
                     list_models(url)
 
     def test_connection_refused(self):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        # the socket is closed now, so nobody listens on this port
         with self.assertRaises(OllamaError):
-            list_models(f"http://127.0.0.1:{port}", timeout=2)
+            list_models(dead_url(), timeout=2)
 
     def test_silent_server_times_out(self):
         def behavior(handler):
@@ -270,7 +234,7 @@ class ListModelsTests(unittest.TestCase):
             ALL_PROXY=proxy, no_proxy="", NO_PROXY="", PYTHONPATH=root,
         )
         code = "import sys; from ada.ollama import list_models; print(list_models(sys.argv[1]))"
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             result = subprocess.run(
                 [sys.executable, "-c", code, url],
                 env=env, capture_output=True, text=True, timeout=30,

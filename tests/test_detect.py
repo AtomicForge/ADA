@@ -1,31 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ada/detect.py (throw-away servers on 127.0.0.1)."""
-import http.server
 import inspect
 import json
-import socket
-import threading
 import time
 import unittest
-from contextlib import contextmanager
 
 from ada import detect
-
-
-class _Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.server.requests.append(self.path)
-        self.server.behavior(self)
-
-    def log_message(self, *args):
-        pass
-
-
-def reply(h, status=200, body=b"{}"):
-    h.send_response(status)
-    h.send_header("Content-Length", str(len(body)))
-    h.end_headers()
-    h.wfile.write(body)
+from local_http import dead_url, reply, serve
 
 
 def ollama(h):
@@ -34,26 +15,6 @@ def ollama(h):
 
 def searx(h):
     reply(h, 200, json.dumps({"results": []}).encode())
-
-
-@contextmanager
-def serve(behavior):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.daemon_threads = True
-    server.requests = []
-    server.behavior = behavior
-    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", server.requests
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def dead_url():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
 class FindOllamaTests(unittest.TestCase):

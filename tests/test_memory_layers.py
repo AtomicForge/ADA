@@ -10,7 +10,7 @@ from ada.memory import (KEEP_RECENT, MAX_BASE, MAX_CONTEXT, MAX_NOTES, MAX_SUMMA
                         update_base)
 from ada.ollama import OllamaError, merge_facts, propose_memory
 from ada.store import Store, StoreError
-from test_memory import say, serve
+from local_http import reply, say, serve
 
 
 class ProfileTests(unittest.TestCase):
@@ -157,10 +157,7 @@ class SummaryTests(unittest.TestCase):
         def cut(handler):
             data = json.dumps({"done": True, "done_reason": "length",
                                "message": {"content": '{"groups":[{"ids":[1],"text":"Coffee"}]}'}}).encode()
-            handler.send_response(200)
-            handler.send_header("Content-Length", str(len(data)))
-            handler.end_headers()
-            handler.wfile.write(data)
+            reply(handler, 200, data)
         with serve(cut) as (url, requests):
             for model in ("local", "remote:cloud"):
                 with self.assertRaises(OllamaError):

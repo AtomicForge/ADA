@@ -165,6 +165,38 @@ class ChatTests(unittest.TestCase):
             button.emit("clicked")
             provider.new_for_value.assert_called_once_with("Bold\ncode\n")
 
+    def test_oversized_reply_stops_once_without_followup(self):
+        turn = self.send("Ich bin 22")
+        with mock.patch.object(app, "MAX_MESSAGE", 2):
+            self.page._piece(turn, "ü🙂")
+            self.assertTrue(self.page._busy)
+            self.page._piece(turn, "x")
+        self.page._finished(turn, "")
+        self.assertTrue(turn.cancelled())
+        self.assertEqual(self.db.get_messages(self.page.chat_id)[-1]["content"], "ü🙂")
+        self.assertFalse(self.db.get_base_memory())
+        self.assertIsNone(self.page._title_job)
+
+    def test_delete_defaults_to_cancel_and_closing_keeps_the_chat(self):
+        self.send("Title")
+        self.page.stop()
+        self.window._ask_delete(None, self.page.chat_id, "Title")
+        dialog = self.window.get_visible_dialog()
+        self.assertEqual(dialog.get_default_response(), "cancel")
+        self.assertEqual(dialog.get_close_response(), "cancel")
+        dialog.emit("response", dialog.get_close_response())
+        self.assertEqual(self.db.list_chats()[0][0], self.page.chat_id)
+
+    def test_closing_search_skips_external_lookup(self):
+        turn = self.send("Question")
+        with mock.patch.object(self.page, "_begin") as begin:
+            self.workers.reset_mock()
+            self.page._ask_terms(turn, [], ["topic"])
+            dialog = self.window.get_visible_dialog()
+            dialog.emit("response", dialog.get_close_response())
+            self.workers.assert_not_called()
+            begin.assert_called_once_with(turn, [], "")
+
     def test_legacy_http_address_needs_confirmation_and_is_bound_to_the_url(self):
         address = "http://192.168.1.23:11434"
         self.db.set_setting("ollama_url", address)

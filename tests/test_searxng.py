@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ada/searxng.py (throw-away server on 127.0.0.1)."""
-import http.server
 import json
-import socket
-import threading
 import time
 import unittest
 import urllib.parse
-from contextlib import contextmanager
 from unittest import mock
 
+from local_http import dead_url, reply, serve
 from ada import searxng
 from ada.searxng import Result, SearxError, build_context, parse_results, search
 
@@ -22,37 +19,8 @@ def item(title="T", url="https://example.org/a", content="C"):
     return {"title": title, "url": url, "content": content}
 
 
-class _Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.server.requests.append(self.path)
-        self.server.behavior(self)
-
-    def log_message(self, *args):  # keep test output quiet
-        pass
-
-
-def reply(handler, status=200, body=None, headers=()):
-    body = answer(item()) if body is None else body
-    handler.send_response(status)
-    for key, value in headers:
-        handler.send_header(key, value)
-    handler.end_headers()
-    handler.wfile.write(body)
-
-
-@contextmanager
-def serve(behavior):
-    """Run a local test server; yields (base_url, list of requested paths)."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.daemon_threads = True
-    server.requests = []
-    server.behavior = behavior
-    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", server.requests
-    finally:
-        server.shutdown()
-        server.server_close()
+def success(handler):
+    reply(handler, body=answer(item()))
 
 
 class ParseResultsTests(unittest.TestCase):
@@ -159,7 +127,7 @@ class BuildContextTests(unittest.TestCase):
 
 class SearchTests(unittest.TestCase):
     def test_success_asks_the_right_path(self):
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             results = search(url, "hello world")
         self.assertEqual(results, [Result("T", "https://example.org/a", "C")])
         self.assertEqual(len(requests), 1)
@@ -169,26 +137,26 @@ class SearchTests(unittest.TestCase):
                          {"q": ["hello world"], "format": ["json"]})
 
     def test_path_prefix_is_kept(self):
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             search(url + "/searx/", "x")
         self.assertTrue(requests[0].startswith("/searx/search?"))
 
     def test_special_characters_are_encoded(self):
         query = "Müller & Söhne? #1 100% a=b+c"
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             search(url, query)
         self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(requests[0]).query)["q"], [query])
         self.assertNotIn("#", requests[0])
 
     def test_query_is_cleaned_and_shortened(self):
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             search(url, "a\nb\x00c  " + "x" * 1000)
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(requests[0]).query)["q"][0]
         self.assertTrue(q.startswith("a b c xxx"))
         self.assertEqual(len(q), searxng.MAX_QUERY)
 
     def test_bad_input_is_rejected_before_any_request(self):
-        with serve(reply) as (url, requests):
+        with serve(success) as (url, requests):
             for bad_url, query in [("ftp://localhost", "x"), ("http://u:p@h", "x"),
                                    (None, "x"), (url, ""), (url, "  \n "), (url, None), (url, 5)]:
                 with self.subTest(url=str(bad_url)[:20], query=query):
@@ -224,7 +192,7 @@ class SearchTests(unittest.TestCase):
             if h.path.startswith("/search"):
                 reply(h, 302, b"", [("Location", "/elsewhere")])
             else:
-                reply(h)
+                success(h)
 
         with serve(behavior) as (url, requests):
             with self.assertRaises(SearxError):
@@ -232,19 +200,15 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
 
     def test_oversized_answer_is_refused(self):
-        with serve(reply) as (url, _):
+        with serve(success) as (url, _):
             with mock.patch("ada.ollama.MAX_RESPONSE_BYTES", 10):
                 with self.assertRaises(SearxError) as cm:
                     search(url, "x")
         self.assertEqual(str(cm.exception), searxng._MSG_INVALID)
 
     def test_connection_refused(self):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        # the socket is closed now, so nobody listens on this port
         with self.assertRaises(SearxError) as cm:
-            search(f"http://127.0.0.1:{port}", "x", timeout=2)
+            search(dead_url(), "x", timeout=2)
         self.assertIn("not reachable", str(cm.exception))
 
     def test_silent_server_times_out(self):

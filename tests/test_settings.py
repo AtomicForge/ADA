@@ -13,7 +13,8 @@ APP = pathlib.Path(__file__).resolve().parent.parent / "ada" / "app.py"
 
 class SettingNamesTests(unittest.TestCase):
     def test_every_name_in_app_py_is_allowed(self):
-        names = set(re.findall(r'(?:get_setting|set_setting|_setting)\(\s*"(\w+)"', APP.read_text(encoding="utf-8")))
+        pattern = r'(?:(?:get|set)_setting\(|_preference\(\s*[\w.]+,)\s*"(\w+)"'
+        names = set(re.findall(pattern, APP.read_text(encoding="utf-8")))
         self.assertTrue(names)
         self.assertEqual(names - set(SETTINGS), set())
 

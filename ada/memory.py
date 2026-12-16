@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from ada.ollama import ChatStream, FIRST_TOKEN_TIMEOUT, qualifiers
+from ada.ollama import FIRST_TOKEN_TIMEOUT, ask, qualifiers
 
 MAX_BASE = 4000
 SUMMARY_AT = 8000
@@ -378,19 +378,8 @@ def summarize(url, model, source, on_stream):
     lines = [line.strip().removeprefix("- ") for line in _lines(source) if line.strip()]
     if not lines:
         return ""
-    messages = [{"role": "system", "content": _SUMMARY_PROMPT},
-                {"role": "user", "content": json.dumps(dict(enumerate(lines, 1)), ensure_ascii=False)}]
-    stream = ChatStream(url, model, messages, first_token_timeout=FIRST_TOKEN_TIMEOUT, output_format=_SUMMARY_FORMAT)
-    on_stream(stream)
-    answer = ""
-    try:
-        for piece in stream:
-            answer += piece
-            if len(answer) > 2 * SUMMARY_AT:
-                return ""
-    finally:
-        stream.cancel()
+    content = json.dumps(dict(enumerate(lines, 1)), ensure_ascii=False)
+    answer = ask(url, model, _SUMMARY_PROMPT, content, on_stream, limit=2 * SUMMARY_AT,
+                 first_token_timeout=FIRST_TOKEN_TIMEOUT, output_format=_SUMMARY_FORMAT)
     result = _parse_summary(answer, lines)
-    if not result or len(result) > MAX_SUMMARY or len(result) >= len(source):
-        return ""
-    return result
+    return result if len(result) <= MAX_SUMMARY and len(result) < len(source) else ""

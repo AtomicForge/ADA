@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""ADA window: unlock screen first, then the chat (added in the next steps).
+"""ADA window, chat and dialogs.
 
 Rule for the whole UI: text from the model or from the internet is only ever
 shown as plain text, never as GTK markup (use_markup stays off).
@@ -40,6 +40,35 @@ LENGTH_HINTS = ("Answer as briefly as possible: a few sentences, no preamble, no
                 "Answer thoroughly: explain the background, give examples and cover edge cases.")
 
 
+def _background(target, *args):
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
+def _button(callback, *args, **props):
+    button = Gtk.Button(**props)
+    button.connect("clicked", callback, *args)
+    return button
+
+
+def _row(*children, spacing=6, **props):
+    row = Gtk.Box(spacing=spacing, **props)
+    for child in children:
+        row.append(child)
+    return row
+
+
+def _confirm(parent, dialog, action, label, callback, *args, destructive=False, cancel="cancel"):
+    """Closing always declines. Destructive actions also default to declining."""
+    dialog.add_response(cancel, cancel.capitalize())
+    dialog.add_response(action, label)
+    style = Adw.ResponseAppearance
+    dialog.set_response_appearance(action, style.DESTRUCTIVE if destructive else style.SUGGESTED)
+    dialog.set_default_response(cancel if destructive else action)
+    dialog.set_close_response(cancel)
+    dialog.connect("response", callback, *args)
+    dialog.present(parent)
+
+
 def _add_version(toolbar):
     """The first AppStream release is the version shipped with this copy of ADA."""
     folder = Path("/app/share/metainfo")
@@ -71,33 +100,30 @@ class UnlockPage(Gtk.Box):
     def __init__(self, new, on_unlock):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                          halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, width_request=320)
-        self._new = new
         self._on_unlock = on_unlock
         self.append(Gtk.Label(label="ADA", css_classes=["title-1"]))
         hint = (f"Choose a new passphrase (at least {MIN_PASSPHRASE} characters, ideally several random words). "
                 "Without it, your chats cannot be recovered." if new
                 else "Enter your passphrase to unlock your chats.")
         self.append(Gtk.Label(label=hint, wrap=True, justify=Gtk.Justification.CENTER))
-        self._entry = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Passphrase")
-        self._entry.connect("activate", self._go)
-        self.append(self._entry)
-        self._again = None
-        if new:
-            self._again = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Repeat passphrase")
-            self._again.connect("activate", self._go)
-            self.append(self._again)
+        self._entry = self._password("Passphrase")
+        self._again = self._password("Repeat passphrase") if new else None
         self._error = Gtk.Label(wrap=True, css_classes=["error"])
         self.append(self._error)
-        button = Gtk.Button(label="Create" if new else "Unlock", css_classes=["suggested-action"])
-        button.connect("clicked", self._go)
-        self.append(button)
+        self.append(_button(self._go, label="Create" if new else "Unlock", css_classes=["suggested-action"]))
+
+    def _password(self, placeholder):
+        entry = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text=placeholder)
+        entry.connect("activate", self._go)
+        self.append(entry)
+        return entry
 
     def focus_first(self):
         self._entry.grab_focus()
 
     def _go(self, *_):
         passphrase = self._entry.get_text()
-        if self._new and passphrase != self._again.get_text():
+        if self._again and passphrase != self._again.get_text():
             self._error.set_text("The two entries do not match.")
             return
         try:
@@ -121,24 +147,13 @@ def _make_tags(buffer):
         buffer.create_tag(name, weight=Pango.Weight.BOLD, scale=scale)
 
 
-_css_ready = False
-
-
-def _install_css():
-    """Style of the question bubble (once per program run)."""
-    global _css_ready
-    if _css_ready:
-        return
-    provider = Gtk.CssProvider()
-    provider.load_from_string(
-        ".bubble { background-color: @accent_bg_color; color: @accent_fg_color; border-radius: 18px; padding: 8px 14px; font-weight: bold; }"
-        ".bubble .quote { font-weight: normal; opacity: 0.8; padding-left: 8px; "
-        "border-left: 3px solid alpha(@accent_fg_color, 0.5); }")
-    Gtk.StyleContext.add_provider_for_display(
-        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    _css_ready = True
-
-
+_CHAT_CSS = """
+textview.chat, textview.chat text { background: none; }
+.bubble { background-color: @accent_bg_color; color: @accent_fg_color;
+          border-radius: 18px; padding: 8px 14px; font-weight: bold; }
+.bubble .quote { font-weight: normal; opacity: 0.8; padding-left: 8px;
+                 border-left: 3px solid alpha(@accent_fg_color, 0.5); }
+"""
 ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
 SERIF_FONTS = '"Noto Serif", "Source Serif 4", "DejaVu Serif", serif'  # free fonts; the first one installed is used
 _zoom_css = None
@@ -156,15 +171,22 @@ def _set_chat_look(**changes):
     css = f".chat, .bubble {{ font-size: {_chat_look['percent']}%; }}"
     if _chat_look["serif"]:
         css += f".chat {{ font-family: {SERIF_FONTS}; }}"  # answers only; code tags keep their own font
-    _zoom_css.load_from_string(css)
+    _zoom_css.load_from_string(_CHAT_CSS + css)
 
 
-def _apply_zoom(percent):
-    _set_chat_look(percent=percent)
+def _preference(store, name):
+    """Optional UI settings only. Connection and memory policies must handle errors explicitly."""
+    try:
+        return store.get_setting(name)
+    except StoreError:
+        return ""
 
 
-def _apply_font(serif):
-    _set_chat_look(serif=serif)
+def _save_preference(store, name, value):
+    try:
+        store.set_setting(name, value)
+    except StoreError:
+        pass  # The current UI choice still works for this session.
 
 
 def _endpoint(store, service, default=""):
@@ -191,6 +213,13 @@ class Request:
         self._stream = stream
         if self.cancelled():  # Stop may have arrived just before the stream was created
             stream.cancel()
+
+    def propose(self, generate, text, **options):
+        """Background work. A failed proposal supplies no edit or summary."""
+        try:
+            return generate(self.url, self.model, text, on_stream=self.track, **options)
+        except OllamaError:
+            return None
 
     def cancel(self):
         self._cancelled.set()
@@ -235,9 +264,7 @@ class ChatPage(Gtk.Box):
         self._choose_model = False
         self._closed = False
         self._answer = []
-        self._answer_len, self._too_long = 0, False
         self._quote_text = ""  # a quoted part of an answer, sent with the next message
-        _install_css()
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                             margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
         self._scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -254,69 +281,42 @@ class ChatPage(Gtk.Box):
                                   xalign=0, wrap=True, css_classes=["dim-label"]))
         self.append(self._scroll)
         if chat_id is not None:  # an old chat opens at its end
-            adjustment = self._scroll.get_vadjustment()
-            pin = adjustment.connect("changed", self._to_bottom)  # the height is known step by step
-            GLib.timeout_add(1500, self._unpin, adjustment, pin)
+            self.to_end(1500)
         self._info = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label"])
         self.append(self._info)
         self._status = Gtk.Label(xalign=0, wrap=True, css_classes=["error"])
         self.append(self._status)
         self._models = Gtk.StringList()
-        row = Gtk.Box(spacing=6)
         self._dropdown = Gtk.DropDown(model=self._models)
-        row.append(self._dropdown)
         self._length = Gtk.DropDown(model=Gtk.StringList.new(["Compact", "Medium", "Detailed"]),
                                     tooltip_text="Answer length")
-        saved = self._setting("answer_length")
+        saved = _preference(store, "answer_length")
         self._length.set_selected(int(saved) if saved in ("0", "1", "2") else 1)
-        self._length.connect("notify::selected", self._on_length)  # after the start value is set
-        row.append(self._length)
+        self._length.connect("notify::selected", lambda dropdown, _: _save_preference(
+            store, "answer_length", str(dropdown.get_selected())))
         self._search = Gtk.CheckButton(label="Web search",
                                        tooltip_text="The model proposes short search terms, you confirm them. "
                                                     "Applies to all messages until you turn it off")
-        row.append(self._search)
         self._entry = Gtk.Entry(hexpand=True, placeholder_text="Message")
         self._entry.connect("activate", self._send)
-        row.append(self._entry)
-        self._button = Gtk.Button(label="Send", css_classes=["suggested-action"])
-        self._button.connect("clicked", self._on_button)
-        row.append(self._button)
+        self._button = _button(lambda _: self.stop() if self._busy else self._send(),
+                               label="Send", css_classes=["suggested-action"])
         self._quote_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=3, margin_top=8, margin_bottom=8,
                                       css_classes=["dim-label"])
-        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER, margin_end=6,
-                           css_classes=["flat", "circular"], tooltip_text="Remove the quote")
-        close.connect("clicked", self._clear_quote)
-        self._quote_bar = Gtk.Box(spacing=8, visible=False, css_classes=["card"])
-        self._quote_bar.append(Gtk.Image(icon_name="mail-reply-sender-symbolic", margin_start=12,
-                                         css_classes=["dim-label"]))
-        self._quote_bar.append(self._quote_label)
-        self._quote_bar.append(close)
+        close = _button(self._clear_quote, icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
+                        margin_end=6, css_classes=["flat", "circular"], tooltip_text="Remove the quote")
+        icon = Gtk.Image(icon_name="mail-reply-sender-symbolic", margin_start=12, css_classes=["dim-label"])
+        self._quote_bar = _row(icon, self._quote_label, close, spacing=8, visible=False, css_classes=["card"])
         self.append(self._quote_bar)
-        self.append(row)
+        self.append(_row(self._dropdown, self._length, self._search, self._entry, self._button))
         self.reload()
-        self._search.set_active(bool(self._searx_url) and self._setting("web_search") == "1")
-        self._search.connect("toggled", self._on_search_toggled)  # after the start value is set
-
-    def _setting(self, name):
-        try:
-            return self._store.get_setting(name)
-        except StoreError:
-            return ""
-
-    def _on_search_toggled(self, button):
-        try:
-            self._store.set_setting("web_search", "1" if button.get_active() else "")
-        except StoreError:
-            pass
-
-    def _on_length(self, dropdown, _param):
-        try:
-            self._store.set_setting("answer_length", str(dropdown.get_selected()))
-        except StoreError:
-            pass
+        self._search.set_active(bool(self._searx_url) and _preference(store, "web_search") == "1")
+        self._search.connect("toggled", lambda button: _save_preference(
+            store, "web_search", "1" if button.get_active() else ""))
 
     def focus_input(self):
-        self._entry.grab_focus_without_selecting()
+        if not self._closed and self.get_root():  # An idle callback can outlive its chat.
+            self._entry.grab_focus_without_selecting()
 
     def type_char(self, code):
         """A key was pressed while the input line was not in focus: move the
@@ -355,7 +355,6 @@ class ChatPage(Gtk.Box):
             # A problem with web search leaves the validated chat server usable.
             self._address_error = str(exc)
         if (url, searx) != (self._url, self._searx_url):
-            self.stop()
             self._cancel_jobs()
         elif not self._auto_enabled():
             self.cancel_memory()
@@ -364,7 +363,7 @@ class ChatPage(Gtk.Box):
         if not searx:
             self._search.set_active(False)
         if url:
-            threading.Thread(target=self._load_models, args=(url, self._load_id), daemon=True).start()
+            _background(self._load_models, url, self._load_id)
         else:
             self._status.set_text(self._address_error)
 
@@ -385,11 +384,11 @@ class ChatPage(Gtk.Box):
     def _busy(self):
         return self._turn is not None
 
-    def stop(self):
+    def stop(self, error=""):
         if self._turn:
             self._turn.cancel()
             # Finish once on the UI thread, before a chat ID can be reused.
-            self._finished(self._turn, "")
+            self._finished(self._turn, error)
 
     def cancel_memory(self):
         if self._turn:
@@ -404,6 +403,7 @@ class ChatPage(Gtk.Box):
         self._summary_attempt = None
 
     def _cancel_jobs(self):
+        self.stop()
         self.cancel_memory()
         if self._title_job:
             self._title_job.cancel()
@@ -411,7 +411,6 @@ class ChatPage(Gtk.Box):
 
     def leave(self):
         self._closed = True
-        self.stop()
         self._cancel_jobs()
 
     def _load_models(self, url, load_id):
@@ -434,44 +433,20 @@ class ChatPage(Gtk.Box):
             self._dropdown.set_selected(names.index(self._wanted_model))
         self._status.set_text(error or self._address_error)
 
-    def _on_button(self, *_):
-        if self._busy:
-            self.stop()
-        else:
-            self._send()
-
     @staticmethod
     def _to_bottom(adjustment):
         adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
 
-    @staticmethod
-    def _unpin(adjustment, handler):
-        adjustment.disconnect(handler)
-        return False  # run only once
-
-    def _show(self, text):
-        """Append text. It never scrolls: the reader decides where to look."""
-        self._buffer.insert(self._buffer.get_end_iter(), text)
-
-    def _show_rich(self, text):
-        for piece, tag in parse_markdown(text):
-            end = self._buffer.get_end_iter()
-            if tag:
-                self._buffer.insert_with_tags_by_name(end, piece, tag)
-            else:
-                self._buffer.insert(end, piece)
-
     def _add_question(self, text):
         """The owner's message in a round bubble. A Label shows plain text only."""
         quote, own = split_quote(text)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        if quote:  # a quoted part of an answer: dimmed, at most 3 lines
-            inner.append(Gtk.Label(label=quote, use_markup=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                                   xalign=0, lines=3, ellipsize=3, max_width_chars=60, css_classes=["quote"]))
-        inner.append(Gtk.Label(label=own, use_markup=False, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                               xalign=0, selectable=True, max_width_chars=60))
-        bubble = Gtk.Box(halign=Gtk.Align.END, css_classes=["bubble"])
-        bubble.append(inner)
+        bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                         halign=Gtk.Align.END, css_classes=["bubble"])
+        style = dict(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, xalign=0, max_width_chars=60, use_markup=False)
+        if quote:
+            bubble.append(Gtk.Label(label=quote, lines=3, ellipsize=Pango.EllipsizeMode.END,
+                                    css_classes=["quote"], **style))
+        bubble.append(Gtk.Label(label=own, selectable=True, **style))
         self._box.append(bubble)
         return bubble
 
@@ -484,35 +459,22 @@ class ChatPage(Gtk.Box):
         self._attach_quote(view)
         self._box.append(view)
         if text:
-            self._show_rich(text)
-            self._add_copy()
+            self._format_answer(text)
         return view
-
-    def _add_copy(self):
-        """Copy exactly the text visible in this answer, including formatted code."""
-        button = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy", halign=Gtk.Align.START, focus_on_click=False, css_classes=["flat"])
-        button.connect("clicked", self._copy, self._buffer)
-        self._box.append(button)
 
     def _copy(self, button, buffer):
         text = buffer.get_text(*buffer.get_bounds(), False)
         self.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(text))
         button.set_icon_name("object-select-symbolic")
         self.focus_input()
-        GLib.timeout_add(1500, self._uncopy, button)
-
-    @staticmethod
-    def _uncopy(button):
-        button.set_icon_name("edit-copy-symbolic")
-        return False  # run only once
+        GLib.timeout_add(1500, button.set_icon_name, "edit-copy-symbolic")
 
     def _attach_quote(self, view):
         """Right-click on selected text in an answer: "Quote" in the context menu."""
         buffer = view.get_buffer()
         action = Gio.SimpleAction.new("quote", None)
-        action.set_enabled(False)
+        buffer.bind_property("has-selection", action, "enabled", GObject.BindingFlags.SYNC_CREATE)
         action.connect("activate", self._quote, buffer)
-        buffer.connect("notify::has-selection", lambda b, _p: action.set_enabled(b.get_has_selection()))
         group = Gio.SimpleActionGroup()
         group.add_action(action)
         view.insert_action_group("answer", group)
@@ -526,7 +488,7 @@ class ChatPage(Gtk.Box):
         if not text:
             return
         self._quote_text = text
-        self._quote_label.set_text("\u201c" + " ".join(text.split()) + "\u201d")
+        self._quote_label.set_text(f"“{' '.join(text.split())}”")
         self._quote_bar.set_visible(True)
         self.focus_input()
 
@@ -542,15 +504,40 @@ class ChatPage(Gtk.Box):
 
     def _format_answer(self, shown):
         """The answer streams as plain text; when it is complete, show it formatted."""
-        if self._view is None:
-            return
-        if shown:
-            self._buffer.set_text("")
-            self._show_rich(shown)
-            self._add_copy()
+        if not shown:
+            self._box.remove(self._view)
         else:
-            self._box.remove(self._view)  # nothing was answered: no empty box
+            buffer = self._buffer
+            buffer.set_text("")
+            for piece, tag in parse_markdown(shown):
+                end = buffer.get_end_iter()
+                if tag:
+                    buffer.insert_with_tags_by_name(end, piece, tag)
+                else:
+                    buffer.insert(end, piece)
+            self._box.append(_button(self._copy, buffer, icon_name="edit-copy-symbolic", tooltip_text="Copy",
+                                     halign=Gtk.Align.START, focus_on_click=False, css_classes=["flat"]))
         self._view, self._buffer = None, None
+
+    def _messages(self, turn, text):
+        """Build the outgoing copy. Only normal chats touch history on disk or memory."""
+        messages = [{"role": "system", "content": date_note()}]
+        hint = LENGTH_HINTS[self._length.get_selected()]
+        if hint:
+            messages.append({"role": "system", "content": hint})
+        if self._incognito:
+            self._history.append({"role": "user", "content": text})
+            return messages + self._history
+
+        if self._chat_id is None:
+            turn.first_words = " ".join(turn.typed.split())[:40]
+            self._chat_id = self._store.create_chat(turn.first_words, turn.model)
+        self._store.add_message(self._chat_id, "user", text)
+        memory = self._store.get_memories().context(turn.typed)
+        if memory:
+            messages.append({"role": "system", "content": MEMORY_HEADER})
+            messages.append({"role": "user", "content": "Saved data\n" + memory})
+        return messages + self._store.get_messages(self._chat_id)
 
     def _send(self, *_):
         text = self._entry.get_text().strip()
@@ -565,27 +552,10 @@ class ChatPage(Gtk.Box):
                         self._auto_enabled())
         text = quote_message(self._quote_text, text)
         try:
-            if self._incognito:  # nothing is stored, the memory is not used
-                self._history.append({"role": "user", "content": text})
-                messages = list(self._history)
-            else:
-                if self._chat_id is None:
-                    first_words = " ".join(turn.typed.split())[:40]
-                    self._chat_id = self._store.create_chat(first_words, model)
-                    turn.first_words = first_words
-                self._store.add_message(self._chat_id, "user", text)
-                messages = self._store.get_messages(self._chat_id)
-                memory = self._store.get_memories().context(turn.typed)
-                if memory:
-                    messages = [{"role": "system", "content": MEMORY_HEADER},
-                                {"role": "user", "content": "Saved data\n" + memory}] + messages
+            messages = self._messages(turn, text)
         except StoreError as exc:
             self._status.set_text(str(exc))
             return
-        hint = LENGTH_HINTS[self._length.get_selected()]
-        if hint:  # sent with this request only, never stored
-            messages = [{"role": "system", "content": hint}] + messages
-        messages = [{"role": "system", "content": date_note()}] + messages  # the clock, never stored
         self._on_change()
         self._status.set_text("")
         self._entry.set_text("")
@@ -593,34 +563,27 @@ class ChatPage(Gtk.Box):
         self._entry.set_sensitive(False)
         self._button.set_label("Stop")
         self._answer = []
-        self._answer_len, self._too_long = 0, False
         self._turn = turn
         bubble = self._add_question(text)
         self._add_answer()
         GLib.timeout_add(100, self._scroll_to, bubble)  # once: your question at the top
         self._info.set_text("Preparing the web search …" if turn.searx_url else self._WAITING)
-        threading.Thread(target=self._prepare, args=(turn, messages, text),
-                         daemon=True).start()
+        _background(self._prepare, turn, messages, text)
 
     def _prepare(self, turn, messages, text):
-        """Background thread. With web search on, the local model first proposes a few
-        SHORT search terms from this one message; the owner confirms them (_ask_terms);
-        only the terms go to SearXNG, never the message. If the proposal fails, nothing
-        is searched. ChatStream builds its request when it is created, so the search
-        has to finish before _begin."""
-        note, terms = "", []
+        """Only confirmed terms go to SearXNG. A failed proposal skips the search."""
+        note = ""
         if turn.searx_url:
             try:
                 terms = propose_search_terms(turn.url, turn.model, text, on_stream=turn.track)
             except OllamaError as exc:
                 note = "Web search skipped: " + str(exc)
             else:
-                if not terms:
-                    note = "Web search skipped: the model found nothing to look up."
-        if terms:
-            GLib.idle_add(self._ask_terms, turn, messages, terms)
-        else:
-            GLib.idle_add(self._begin, turn, messages, note)
+                if terms:
+                    GLib.idle_add(self._ask_terms, turn, messages, terms)
+                    return
+                note = "Web search skipped: the model found nothing to look up."
+        GLib.idle_add(self._begin, turn, messages, note)
 
     def _ask_terms(self, turn, messages, terms):
         if turn is not self._turn:
@@ -630,13 +593,7 @@ class ChatPage(Gtk.Box):
                                  body="Only these terms are sent to your SearXNG, not your message. "
                                       "You can change them; separate them with ;")
         dialog.set_extra_child(entry)
-        dialog.add_response("skip", "Skip")
-        dialog.add_response("search", "Search")
-        dialog.set_response_appearance("search", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("search")
-        dialog.set_close_response("skip")
-        dialog.connect("response", self._terms_answer, entry, turn, messages)
-        dialog.present(self)
+        _confirm(self, dialog, "search", "Search", self._terms_answer, entry, turn, messages, cancel="skip")
 
     def _terms_answer(self, _dialog, response, entry, turn, messages):
         if turn is not self._turn:
@@ -646,8 +603,7 @@ class ChatPage(Gtk.Box):
             self._begin(turn, messages, "")
             return
         self._info.set_text("Searching the web …")
-        threading.Thread(target=self._search_then_begin, args=(turn, messages, terms),
-                         daemon=True).start()
+        _background(self._search_then_begin, turn, messages, terms)
 
     def _search_then_begin(self, turn, messages, terms):
         """Background thread: ask SearXNG for each confirmed term. The results are
@@ -680,7 +636,7 @@ class ChatPage(Gtk.Box):
             self._finished(turn, str(exc))
             return
         turn.track(stream)
-        threading.Thread(target=self._run, args=(turn, stream, note), daemon=True).start()
+        _background(self._run, turn, stream, note)
 
     def _run(self, turn, stream, note):
         error = note
@@ -693,11 +649,7 @@ class ChatPage(Gtk.Box):
 
     def _make_title(self, job, text, first_words):
         """Background: the model names the chat from your first message. A failure changes nothing."""
-        try:
-            title = propose_title(job.url, job.model, text, on_stream=job.track)
-        except OllamaError:
-            title = ""
-        GLib.idle_add(self._titled, job, first_words, title)
+        GLib.idle_add(self._titled, job, first_words, job.propose(propose_title, text))
 
     def _titled(self, job, first_words, title):
         if job is not self._title_job:
@@ -723,11 +675,12 @@ class ChatPage(Gtk.Box):
         note.set_default_action("app.show")
         window.get_application().send_notification("answer-ready", note)
 
-    def to_end(self):
+    def to_end(self, duration=800):
+        """Keep the end visible as the layout grows, then release the scroll position."""
         adjustment = self._scroll.get_vadjustment()
         self._to_bottom(adjustment)
-        pin = adjustment.connect("changed", self._to_bottom)  # the layout grows while we scroll
-        GLib.timeout_add(800, self._unpin, adjustment, pin)
+        pin = adjustment.connect("changed", self._to_bottom)
+        GLib.timeout_add(duration, adjustment.disconnect, pin)
 
     def _learn(self, turn):
         """Only explicit declarations can update the profile, even for very short messages."""
@@ -752,17 +705,12 @@ class ChatPage(Gtk.Box):
         if edit:
             self._profile_job = job
         self._memory_jobs.add(job)
-        threading.Thread(target=self._remember, args=(job, turn.typed, "" if edit else current.notes, edit),
-                         daemon=True).start()
+        _background(self._remember, job, turn.typed, "" if edit else current.notes, edit)
 
     def _remember(self, job, text, known, edit):
         """Background: ask for facts in the owner's newest message only, then save new ones."""
-        try:
-            facts = propose_memory(job.url, job.model, [text], known=known, on_stream=job.track,
-                                   profile=edit is not None)
-        except OllamaError:
-            facts = []
-        GLib.idle_add(self._remembered, job, facts, edit)
+        facts = job.propose(propose_memory, [text], known=known, profile=edit is not None)
+        GLib.idle_add(self._remembered, job, facts or [], edit)
 
     def _remembered(self, job, facts, edit=None):
         if job not in self._memory_jobs:
@@ -797,27 +745,23 @@ class ChatPage(Gtk.Box):
 
     def maybe_summarize(self):
         """At most one local summary at a time. Never include Base Memory or chat messages."""
-        if self._closed or self._summary_job or not self._auto_enabled() or not self.model():
+        model = self.model()
+        if self._closed or self._summary_job or not self._auto_enabled() or not model:
             return
         try:
             snapshot = self._store.get_memories()
         except StoreError:
             return
         source, covered = snapshot.summary_input()
-        attempt = (snapshot.covered, len(snapshot.notes), self.model())
+        attempt = (snapshot.covered, len(snapshot.notes), model)
         if not source or attempt == self._summary_attempt:
             return
         self._summary_attempt = attempt
-        job = self._summary_job = Request(self._url, self.model())
-        threading.Thread(target=self._summarize, args=(job, source, covered, snapshot.notes),
-                         daemon=True).start()
+        job = self._summary_job = Request(self._url, model)
+        _background(self._summarize, job, source, covered, snapshot.notes)
 
     def _summarize(self, job, source, covered, notes):
-        try:
-            result = summarize(job.url, job.model, source, job.track)
-        except OllamaError:
-            result = ""
-        GLib.idle_add(self._summarized, job, notes, covered, result)
+        GLib.idle_add(self._summarized, job, notes, covered, job.propose(summarize, source))
 
     def _summarized(self, job, notes, covered, result):
         if job is not self._summary_job:
@@ -839,24 +783,20 @@ class ChatPage(Gtk.Box):
             self._status.set_text(str(exc))
 
     def _piece(self, turn, piece):
-        if turn is not self._turn or self._too_long:
+        if turn is not self._turn:
             return
         if not self._answer:
             self._info.set_text("")
         self._answer.append(piece)
-        self._answer_len += len(piece)
-        self._show(piece)
-        if self._answer_len > MAX_MESSAGE:  # more than the database accepts: stop here
-            self._too_long = True
-            self.stop()
+        self._buffer.insert(self._buffer.get_end_iter(), piece)
+        if self._buffer.get_char_count() > MAX_MESSAGE:
+            self.stop("The answer was too long and was stopped. Only the beginning is saved.")
 
     def _finished(self, turn, error):
         if turn is not self._turn:
             return
         self._turn = None
         answer = "".join(self._answer)[:MAX_MESSAGE]
-        if self._too_long:
-            error = error or "The answer was too long and was stopped. Only the beginning is saved."
         try:
             if answer and self._incognito:
                 self._history.append({"role": "assistant", "content": answer})
@@ -871,8 +811,7 @@ class ChatPage(Gtk.Box):
         complete = answer and not error and not turn.cancelled()
         if complete and turn.first_words:
             self._title_job = Request(turn.url, turn.model)
-            threading.Thread(target=self._make_title, args=(self._title_job, turn.typed, turn.first_words),
-                             daemon=True).start()
+            _background(self._make_title, self._title_job, turn.typed, turn.first_words)
         if complete and turn.allow_memory and self._auto_enabled():
             self._learn(turn)
         self._button.set_label("Send")
@@ -880,6 +819,12 @@ class ChatPage(Gtk.Box):
         self._entry.grab_focus()
         if complete:
             self._notify()
+
+
+def _toolbar(content):
+    toolbar = Adw.ToolbarView(content=content)
+    toolbar.add_top_bar(Adw.HeaderBar())
+    return toolbar
 
 
 class MemoryDialog(Adw.Dialog):
@@ -912,26 +857,18 @@ class MemoryDialog(Adw.Dialog):
         self._add_page("summary", "Summary", self._summary,
                        "Read-only summary of older notes. Recent notes stay in full. Edit the originals "
                        "in Memory to correct them, or discard the summary to use the originals again.")
-        self._suggest = Gtk.Button(label="Suggest facts", sensitive=self._original is not None)
-        self._suggest.connect("clicked", self._on_suggest)
-        self._discard = Gtk.Button(label="Discard summary", visible=False)
-        self._discard.connect("clicked", self._on_discard)
+        ready = self._original is not None
+        self._suggest = _button(self._on_suggest, label="Suggest facts", sensitive=ready)
+        self._discard = _button(self._on_discard, label="Discard summary", visible=False)
         self._pages.connect("notify::visible-child-name", self._page_changed)
-        save = Gtk.Button(label="Save", css_classes=["suggested-action"], sensitive=self._original is not None)
-        save.connect("clicked", self._on_save)
-        buttons = Gtk.Box(spacing=6, halign=Gtk.Align.END)
-        buttons.append(self._suggest)
-        buttons.append(self._discard)
-        buttons.append(save)
+        save = _button(self._on_save, label="Save", css_classes=["suggested-action"], sensitive=ready)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                       margin_top=6, margin_bottom=12, margin_start=16, margin_end=16)
         box.append(Gtk.StackSwitcher(stack=self._pages, halign=Gtk.Align.CENTER))
         box.append(self._pages)
         box.append(self._status)
-        box.append(buttons)
-        toolbar = Adw.ToolbarView(content=box)
-        toolbar.add_top_bar(Adw.HeaderBar())
-        self.set_child(toolbar)
+        box.append(_row(self._suggest, self._discard, save, halign=Gtk.Align.END))
+        self.set_child(_toolbar(box))
         self.connect("closed", self._cancel_suggestion)
 
     def _add_page(self, name, title, buffer, hint, limit=None):
@@ -1007,15 +944,12 @@ class MemoryDialog(Adw.Dialog):
         self._status.set_text("The model is reading your messages …")
         self._suggested_from = self._text(self._base if profile else self._buffer)
         self._job = Request(self._chat.url(), model)
-        threading.Thread(target=self._propose, args=(self._job, texts, profile), daemon=True).start()
+        _background(self._propose, self._job, texts, profile)
 
     def _propose(self, job, texts, profile):
-        try:
-            facts = propose_memory(job.url, job.model, texts, on_stream=job.track, profile=profile)
-            error = ""
-        except OllamaError:
-            facts, error = [], "Could not suggest facts."
-        GLib.idle_add(self._proposed, job, facts, error, profile)
+        facts = job.propose(propose_memory, texts, profile=profile)
+        error = "Could not suggest facts." if facts is None else ""
+        GLib.idle_add(self._proposed, job, facts or [], error, profile)
 
     def _proposed(self, job, facts, error, profile):
         if job is not self._job or job.cancelled():
@@ -1052,36 +986,29 @@ class SettingsDialog(Adw.Dialog):
         self._auto = Gtk.CheckButton(label="Update memory automatically",
                                      active=store.get_setting("auto_memory") != "0")
         self._status = Gtk.Label(xalign=0, wrap=True)
-        self._find = Gtk.Button(label="Find automatically")
-        self._find.connect("clicked", self._on_find)
-        save = Gtk.Button(label="Save", css_classes=["suggested-action"])
-        save.connect("clicked", self._on_save)
-        buttons = Gtk.Box(spacing=6, halign=Gtk.Align.END)
-        buttons.append(self._find)
-        buttons.append(save)
+        self._find = _button(self._on_find, label="Find automatically")
+        save = _button(self._on_save, label="Save", css_classes=["suggested-action"])
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                       margin_top=6, margin_bottom=12, margin_start=12, margin_end=12)
-        for label, entry in (("Ollama address", self._ollama), ("SearXNG address (web search)", self._searx)):
+        for label, entry in (("Ollama address", self._ollama), ("SearXNG address (web search)", self._searx),
+                             ("Font of the answers", self._font)):
             box.append(Gtk.Label(label=label, xalign=0))
             box.append(entry)
-        box.append(Gtk.Label(label="Font of the answers", xalign=0))
-        box.append(self._font)
         box.append(self._auto)
         box.append(Gtk.Label(label="Your Ollama server receives the chat history and saved memory for every "
                                    "normal chat. Automatic updates add notes, refresh profile fields from clear "
                                    "statements and summarize older notes.",
                              xalign=0, wrap=True, css_classes=["dim-label"]))
         box.append(self._status)
-        box.append(buttons)
-        toolbar = Adw.ToolbarView(content=box)
-        toolbar.add_top_bar(Adw.HeaderBar())
+        box.append(_row(self._find, save, halign=Gtk.Align.END))
+        toolbar = _toolbar(box)
         _add_version(toolbar)
         self.set_child(toolbar)
 
     def _on_find(self, *_):
         self._find.set_sensitive(False)
         self._status.set_text("Looking on this computer …")
-        threading.Thread(target=self._detect, daemon=True).start()
+        _background(self._detect)
 
     def _detect(self):
         GLib.idle_add(self._detected, find_ollama(), find_searxng())
@@ -1097,40 +1024,30 @@ class SettingsDialog(Adw.Dialog):
                               else "Nothing found. Is the container running? Enter the address by hand.")
 
     def _on_save(self, *_):
-        try:
-            ollama_url = validate_url(self._ollama.get_text().strip() or DEFAULT_URL)
-            searx_text = self._searx.get_text().strip()
-            searx_url = validate_url(searx_text) if searx_text else ""
-        except OllamaError as exc:
-            self._status.set_text(str(exc))
-            return
-        values = {"ollama_url": ollama_url, "searxng_url": searx_url,
-                  "auto_memory": "1" if self._auto.get_active() else "0",
+        values = {"auto_memory": "1" if self._auto.get_active() else "0",
                   "answer_font": "serif" if self._font.get_selected() == 1 else "sans"}
         warnings = []
         try:
-            for service, url in (("ollama", ollama_url), ("searxng", searx_url)):
+            for name, entry, default in (("Ollama", self._ollama, DEFAULT_URL), ("SearXNG", self._searx, "")):
+                address = entry.get_text().strip() or default
+                url = validate_url(address) if address else ""
                 if url and requires_https(url):
                     self._status.set_text("Use HTTPS outside localhost and private IP ranges.")
                     return
+                service = name.lower()
+                values[service + "_url"] = url
                 key = service + "_http_ok"
                 values[key] = url if url and needs_plaintext_warning(url) else ""
                 if values[key] and self._store.get_setting(key) != url:
-                    warnings.append(("Ollama" if service == "ollama" else "SearXNG") + " — " + url)
-        except StoreError as exc:
+                    warnings.append(f"{name} — {url}")
+        except (OllamaError, StoreError) as exc:
             self._status.set_text(str(exc))
             return
         if warnings:
             dialog = Adw.AlertDialog(heading="Allow unencrypted HTTP?",
                                      body="Others on the network may read or change chats, memory or search "
                                           "terms in transit. Use HTTPS when possible.\n\n" + "\n".join(warnings))
-            dialog.add_response("cancel", "Cancel")
-            dialog.add_response("allow", "Allow HTTP")
-            dialog.set_response_appearance("allow", Adw.ResponseAppearance.DESTRUCTIVE)
-            dialog.set_default_response("cancel")
-            dialog.set_close_response("cancel")
-            dialog.connect("response", self._http_answer, values)
-            dialog.present(self)
+            _confirm(self, dialog, "allow", "Allow HTTP", self._http_answer, values, destructive=True)
             return
         self._save(values)
 
@@ -1144,7 +1061,7 @@ class SettingsDialog(Adw.Dialog):
         except StoreError as exc:
             self._status.set_text(str(exc))
             return
-        _apply_font(values["answer_font"] == "serif")
+        _set_chat_look(serif=values["answer_font"] == "serif")
         self._on_saved()
         self.close()
 
@@ -1154,7 +1071,6 @@ class Window(Adw.ApplicationWindow):
         super().__init__(title="ADA", default_width=900, default_height=650, **kwargs)
         self._store = None
         self._chat = None
-        self._ids = []
         self._header = Adw.HeaderBar()
         self._view = Adw.ToolbarView()
         self._view.add_top_bar(self._header)
@@ -1177,11 +1093,12 @@ class Window(Adw.ApplicationWindow):
         self.add_controller(wheel)
 
     def _on_key(self, _controller, keyval, _code, state):
-        if (self._store and self.get_visible_dialog() is None and state & Gdk.ModifierType.CONTROL_MASK
-                and keyval in (Gdk.KEY_s, Gdk.KEY_S)):  # Ctrl+S: show or hide the sidebar
-            self._split.set_show_sidebar(not self._split.get_show_sidebar())
-            return True
-        if self._store and self.get_visible_dialog() is None and state & Gdk.ModifierType.CONTROL_MASK:
+        if not self._store or self.get_visible_dialog() is not None:
+            return False
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            if keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                self._split.set_show_sidebar(not self._split.get_show_sidebar())
+                return True
             step = {Gdk.KEY_plus: 1, Gdk.KEY_equal: 1, Gdk.KEY_KP_Add: 1,
                     Gdk.KEY_minus: -1, Gdk.KEY_KP_Subtract: -1}.get(keyval)
             if step:  # Ctrl+plus / Ctrl+minus: the chat text gets bigger or smaller
@@ -1192,7 +1109,7 @@ class Window(Adw.ApplicationWindow):
                 return True
         blocked = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK
                    | Gdk.ModifierType.META_MASK | Gdk.ModifierType.SUPER_MASK)
-        if not self._chat or self.get_visible_dialog() is not None or state & blocked:
+        if not self._chat or state & blocked:
             return False
         return self._chat.type_char(Gdk.keyval_to_unicode(keyval))
 
@@ -1218,42 +1135,30 @@ class Window(Adw.ApplicationWindow):
 
     def _set_zoom(self, index):
         self._zoom = max(0, min(index, len(ZOOM_STEPS) - 1))
-        _apply_zoom(ZOOM_STEPS[self._zoom])
-        try:
-            self._store.set_setting("zoom", str(ZOOM_STEPS[self._zoom]))
-        except StoreError:
-            pass
+        percent = ZOOM_STEPS[self._zoom]
+        _set_chat_look(percent=percent)
+        _save_preference(self._store, "zoom", str(percent))
 
     def _unlocked(self, store):
         self._view.set_reveal_bottom_bars(False)
         self._store = store
-        try:
-            saved = store.get_setting("zoom")
-        except StoreError:
-            saved = ""
-        self._zoom = ZOOM_STEPS.index(int(saved)) if saved in [str(s) for s in ZOOM_STEPS] else ZOOM_STEPS.index(100)
-        _apply_zoom(ZOOM_STEPS[self._zoom])
-        try:
-            _apply_font(store.get_setting("answer_font") == "serif")
-        except StoreError:
-            pass
+        saved = _preference(store, "zoom")
+        percent = int(saved) if saved in map(str, ZOOM_STEPS) else 100
+        self._zoom = ZOOM_STEPS.index(percent)
+        _set_chat_look(percent=percent, serif=_preference(store, "answer_font") == "serif")
         self._wheel = 0.0
         self._split = Adw.OverlaySplitView(show_sidebar=True)
         toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (Ctrl+S)")
         toggle.bind_property("active", self._split, "show-sidebar",
                              GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         self._header.pack_start(toggle)
-        memory = Gtk.Button(label="Memory")
-        memory.connect("clicked", lambda *_: MemoryDialog(self._store, self._chat).present(self))
-        self._header.pack_end(memory)
-        settings = Gtk.Button(icon_name="preferences-system-symbolic", tooltip_text="Settings")
-        settings.connect("clicked", lambda *_: SettingsDialog(self._store, self._chat.reload).present(self))
-        self._header.pack_end(settings)
-        new = Gtk.Button(label="New chat", margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
-        new.connect("clicked", lambda *_: self._open())
-        ghost = Gtk.Button(label="Incognito chat", margin_bottom=6, margin_start=6, margin_end=6,
-                           tooltip_text="Not saved, no memory")
-        ghost.connect("clicked", lambda *_: self._open(incognito=True))
+        self._header.pack_end(_button(lambda _: MemoryDialog(store, self._chat).present(self), label="Memory"))
+        self._header.pack_end(_button(lambda _: SettingsDialog(store, self._chat.reload).present(self),
+                                      icon_name="preferences-system-symbolic", tooltip_text="Settings"))
+        new = _button(lambda _: self._open(), label="New chat",
+                      margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        ghost = _button(lambda _: self._open(incognito=True), label="Incognito chat",
+                        margin_bottom=6, margin_start=6, margin_end=6, tooltip_text="Not saved, no memory")
         self._list = Gtk.ListBox(css_classes=["navigation-sidebar"])
         self._list.connect("row-activated", self._row_activated)
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1275,27 +1180,22 @@ class Window(Adw.ApplicationWindow):
     def _refresh(self):
         """Rebuild the chat list; the open chat is highlighted."""
         self._list.remove_all()
-        self._ids = []
         try:
-            chats = self._store.list_chats()
+            self._chats = self._store.list_chats()
         except StoreError:
-            return
-        for chat_id, title, model, _updated in chats:
-            row = Gtk.Box(spacing=6)
-            row.append(Gtk.Label(label=" ".join(title.split()), xalign=0, hexpand=True, ellipsize=3))  # 3 = end
-            pencil = Gtk.Button(icon_name="document-edit-symbolic", css_classes=["flat"], tooltip_text="Rename")
-            pencil.connect("clicked", self._ask_rename, chat_id, title)
-            row.append(pencil)
-            trash = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["flat"], tooltip_text="Delete")
-            trash.connect("clicked", self._ask_delete, chat_id, title)
-            row.append(trash)
-            self._list.append(row)
-            self._ids.append((chat_id, model))
+            self._chats = []
+        for index, (chat_id, title, _, _) in enumerate(self._chats):
+            label = Gtk.Label(label=" ".join(title.split()), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            rename = _button(self._ask_rename, chat_id, title, icon_name="document-edit-symbolic",
+                             css_classes=["flat"], tooltip_text="Rename")
+            delete = _button(self._ask_delete, chat_id, title, icon_name="user-trash-symbolic",
+                             css_classes=["flat"], tooltip_text="Delete")
+            self._list.append(_row(label, rename, delete))
             if chat_id == self._chat.chat_id:
-                self._list.select_row(self._list.get_row_at_index(len(self._ids) - 1))
+                self._list.select_row(self._list.get_row_at_index(index))
 
     def _row_activated(self, _list, row):
-        chat_id, model = self._ids[row.get_index()]
+        chat_id, _, model, _ = self._chats[row.get_index()]
         if chat_id != self._chat.chat_id:
             self._open(chat_id, model)
 
@@ -1303,13 +1203,7 @@ class Window(Adw.ApplicationWindow):
         entry = Gtk.Entry(text=title)
         dialog = Adw.AlertDialog(heading="Rename chat")
         dialog.set_extra_child(entry)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("rename", "Rename")
-        dialog.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("rename")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", self._rename_answer, chat_id, entry)
-        dialog.present(self)
+        _confirm(self, dialog, "rename", "Rename", self._rename_answer, chat_id, entry)
 
     def _rename_answer(self, _dialog, response, chat_id, entry):
         if response == "rename":
@@ -1322,13 +1216,7 @@ class Window(Adw.ApplicationWindow):
     def _ask_delete(self, _button, chat_id, title):
         dialog = Adw.AlertDialog(heading="Delete chat?",
                                  body=f"“{title}” will be deleted permanently.")
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("delete", "Delete")
-        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", self._delete_answer, chat_id)
-        dialog.present(self)
+        _confirm(self, dialog, "delete", "Delete", self._delete_answer, chat_id, destructive=True)
 
     def _delete_answer(self, _dialog, response, chat_id):
         if response != "delete":
@@ -1360,10 +1248,6 @@ class App(Adw.Application):
         self.add_action(show)
 
     def do_activate(self):
-        css = Gtk.CssProvider()
-        css.load_from_string("textview.chat, textview.chat text { background: none; }")
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         (self.props.active_window or Window(application=self)).present()
 
 
