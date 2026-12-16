@@ -1,57 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the memory proposals in ada/ollama.py (throw-away server on 127.0.0.1)."""
-import http.server
 import json
-import threading
 import time
 import unittest
-from contextlib import contextmanager
 from unittest import mock
 
+from local_http import line, reply, say, send, serve, start
 from ada import ollama
 from ada.ollama import OllamaError, merge_facts, parse_facts, propose_memory
-
-
-class _Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        self.server.requests.append((self.path, self.rfile.read(length)))
-        self.server.behavior(self)
-
-    def log_message(self, *args):  # keep test output quiet
-        pass
-
-
-@contextmanager
-def serve(behavior):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.daemon_threads = True
-    server.requests = []
-    server.behavior = behavior
-    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", server.requests
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def say(*pieces):
-    """A server that streams the given pieces of text as the answer."""
-    def behavior(h):
-        h.send_response(200)
-        h.send_header("Transfer-Encoding", "chunked")
-        h.end_headers()
-        h.close_connection = True
-        for text, done in [(p, False) for p in pieces] + [("", True)]:
-            obj = {"message": {"role": "assistant", "content": text}, "done": done}
-            data = json.dumps(obj).encode() + b"\n"
-            h.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-            h.wfile.flush()
-        h.wfile.write(b"0\r\n\r\n")
-    return behavior
 
 
 class ParseFactsTests(unittest.TestCase):
@@ -134,6 +90,12 @@ class ProposeMemoryTests(unittest.TestCase):
         with serve(say("- Mag ", "Podman\n- Zwe", "ites\nPlauderei")) as (url, _):
             self.assertEqual(propose_memory(url, "m", ["x"]), ["Mag Podman", "Zweites"])
 
+    def test_only_ordinary_notes_accept_complete_lines_from_an_oversized_reply(self):
+        with serve(say("- Age: 22\n- Likes coffee\n")) as (url, _), mock.patch.object(
+                ollama, "MAX_PROPOSAL_ANSWER", 12):
+            self.assertEqual(propose_memory(url, "m", ["x"]), ["Age: 22"])
+            self.assertEqual(propose_memory(url, "m", ["x"], profile=True), [])
+
     def test_nothing_to_remember(self):
         with serve(say("NONE")) as (url, _):
             self.assertEqual(propose_memory(url, "m", ["Hallo"]), [])
@@ -163,17 +125,10 @@ class ProposeMemoryTests(unittest.TestCase):
 
     def test_endless_answer_is_cut_and_stops_quickly(self):
         def behavior(h):
-            h.send_response(200)
-            h.send_header("Transfer-Encoding", "chunked")
-            h.end_headers()
-            h.close_connection = True
+            start(h)
             for i in range(1000):
                 text = f"- fact {i}\n" if i < 3 else "- cut-" + "x" * 50 + "\n"
-                data = json.dumps({"message": {"content": text}, "done": False}).encode() + b"\n"
-                try:
-                    h.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-                    h.wfile.flush()
-                except OSError:
+                if not send(h, line(text)):
                     return
                 time.sleep(0.01)
 
@@ -187,25 +142,15 @@ class ProposeMemoryTests(unittest.TestCase):
         self.assertLessEqual(len(facts), 5)
 
     def test_server_errors_raise(self):
-        def behavior(h):
-            body = b'{"error": "model not found"}'
-            h.send_response(404)
-            h.send_header("Content-Length", str(len(body)))
-            h.end_headers()
-            h.wfile.write(body)
-
-        with serve(behavior) as (url, _):
+        with serve(lambda h: reply(h, 404, b'{"error": "model not found"}')) as (url, _):
             with self.assertRaises(OllamaError) as cm:
                 propose_memory(url, "m", ["x"])
         self.assertIn("not found", str(cm.exception))
 
     def test_cut_off_answer_raises(self):
         def behavior(h):
-            h.send_response(200)
-            h.send_header("Connection", "close")
-            h.end_headers()
-            h.close_connection = True
-            h.wfile.write(b'{"message": {"content": "- Teil"}, "done": false}\n')
+            start(h, chunked=False)
+            send(h, line("- Teil"), chunked=False)
 
         with serve(behavior) as (url, _):
             with self.assertRaises(OllamaError):

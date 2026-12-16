@@ -8,27 +8,6 @@ from ada import ollama
 from ada.ollama import MAX_TITLE_CHARS, MAX_TITLE_INPUT, MAX_TITLE_WORDS, OllamaError, parse_title, propose_title
 
 
-class FakeStream:
-    """Replaces ChatStream: records the request and answers with a fixed text."""
-    sent = None
-    created = 0
-    cancelled = 0
-    answer = "Cabbage varieties\n"
-    fail = False
-
-    def __init__(self, base_url, model, messages, idle_timeout=60.0, first_token_timeout=None):
-        FakeStream.sent = messages
-        FakeStream.created += 1
-
-    def __iter__(self):
-        if FakeStream.fail:
-            raise OllamaError("Ollama did not answer in time.")
-        yield FakeStream.answer
-
-    def cancel(self):
-        FakeStream.cancelled += 1
-
-
 class ParseTitleTests(unittest.TestCase):
     def test_plain_title(self):
         self.assertEqual(parse_title("Cabbage varieties"), "Cabbage varieties")
@@ -55,30 +34,30 @@ class ParseTitleTests(unittest.TestCase):
 
 class ProposeTitleTests(unittest.TestCase):
     def setUp(self):
-        FakeStream.created, FakeStream.cancelled, FakeStream.fail = 0, 0, False
-        FakeStream.answer = "Cabbage varieties\n"
+        self.factory = self.enterContext(mock.patch.object(ollama, "ChatStream", autospec=True))
+        self.stream = self.factory.return_value
+        self.stream.__iter__.return_value = ["Cabbage varieties\n"]
 
     def run_propose(self, text):
-        with mock.patch.object(ollama, "ChatStream", FakeStream):
-            return propose_title("http://127.0.0.1:1", "m", text)
+        return propose_title("http://127.0.0.1:1", "m", text)
 
     def test_only_the_one_message_goes_in(self):
         self.assertEqual(self.run_propose("Which cabbage varieties grow well?"), "Cabbage varieties")
-        system, user = FakeStream.sent
-        self.assertEqual(len(FakeStream.sent), 2)
+        system, user = self.factory.call_args.args[2]
+        self.assertEqual(len(self.factory.call_args.args[2]), 2)
         self.assertEqual(system["content"], ollama._TITLE_PROMPT)
         self.assertEqual(user["content"], "Which cabbage varieties grow well?")
-        self.assertEqual(FakeStream.cancelled, 1)
+        self.stream.cancel.assert_called_once_with()
 
     def test_input_is_cut(self):
         self.run_propose("y" * (MAX_TITLE_INPUT + 500))
-        self.assertEqual(len(FakeStream.sent[1]["content"]), MAX_TITLE_INPUT)
+        self.assertEqual(len(self.factory.call_args.args[2][1]["content"]), MAX_TITLE_INPUT)
 
     def test_failure_raises(self):
-        FakeStream.fail = True
+        self.stream.__iter__.side_effect = OllamaError("Timed out")
         with self.assertRaises(OllamaError):
             self.run_propose("hello")
-        self.assertEqual(FakeStream.cancelled, 1)
+        self.stream.cancel.assert_called_once_with()
 
     def test_non_string_raises(self):
         with self.assertRaises(OllamaError):
@@ -86,12 +65,12 @@ class ProposeTitleTests(unittest.TestCase):
 
     def test_empty_text_creates_no_stream(self):
         self.assertEqual(self.run_propose("   "), "")
-        self.assertEqual(FakeStream.created, 0)
+        self.factory.assert_not_called()
 
     def test_long_answer_gives_a_short_title(self):
-        FakeStream.answer = "Soup\n" + "z" * 5000
+        self.stream.__iter__.return_value = ["Soup\n" + "z" * 5000]
         self.assertEqual(self.run_propose("hi"), "Soup")
-        FakeStream.answer = "word " * 1000
+        self.stream.__iter__.return_value = ["word " * 1000]
         self.assertLessEqual(len(self.run_propose("hi")), MAX_TITLE_CHARS)
 
 

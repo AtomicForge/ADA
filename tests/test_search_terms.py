@@ -9,26 +9,6 @@ from ada.ollama import (MAX_PROPOSAL_INPUT, MAX_TERM_CHARS, MAX_TERM_WORDS, Olla
                         propose_search_terms, split_terms)
 
 
-class FakeStream:
-    """Replaces ChatStream: records the request and answers with a fixed text."""
-    sent = None
-    created = 0
-    answer = "- Kuenstler Beispiel\n"
-    fail = False
-
-    def __init__(self, base_url, model, messages, idle_timeout=60.0, first_token_timeout=None):
-        FakeStream.sent = messages
-        FakeStream.created += 1
-
-    def __iter__(self):
-        if FakeStream.fail:
-            raise OllamaError("Ollama did not answer in time.")
-        yield FakeStream.answer
-
-    def cancel(self):
-        pass
-
-
 class ParseTermsTests(unittest.TestCase):
     def test_only_dash_lines(self):
         self.assertEqual(parse_terms("Sure!\n- Foo Bar\nnoise\n- Baz\n"), ["Foo Bar", "Baz"])
@@ -74,17 +54,17 @@ class SplitTermsTests(unittest.TestCase):
 
 class ProposeTests(unittest.TestCase):
     def setUp(self):
-        FakeStream.created, FakeStream.fail = 0, False
-        FakeStream.answer = "- Kuenstler Beispiel\n"
+        self.factory = self.enterContext(mock.patch.object(ollama, "ChatStream", autospec=True))
+        self.stream = self.factory.return_value
+        self.stream.__iter__.return_value = ["- Kuenstler Beispiel\n"]
 
     def run_propose(self, text):
-        with mock.patch.object(ollama, "ChatStream", FakeStream):
-            return propose_search_terms("http://127.0.0.1:1", "m", text)
+        return propose_search_terms("http://127.0.0.1:1", "m", text)
 
     def test_only_the_one_message_goes_in(self):
         self.assertEqual(self.run_propose("Wer ist Kuenstler Beispiel?"), ["Kuenstler Beispiel"])
-        system, user = FakeStream.sent
-        self.assertEqual(len(FakeStream.sent), 2)
+        system, user = self.factory.call_args.args[2]
+        self.assertEqual(len(self.factory.call_args.args[2]), 2)
         self.assertEqual(system["content"], ollama._TERMS_PROMPT)
         self.assertEqual(user["content"], "Wer ist Kuenstler Beispiel?")
         self.assertNotIn("SEARCH_RESULTS", user["content"])
@@ -92,10 +72,10 @@ class ProposeTests(unittest.TestCase):
 
     def test_input_is_cut(self):
         self.run_propose("y" * (MAX_PROPOSAL_INPUT + 500))
-        self.assertEqual(len(FakeStream.sent[1]["content"]), MAX_PROPOSAL_INPUT)
+        self.assertEqual(len(self.factory.call_args.args[2][1]["content"]), MAX_PROPOSAL_INPUT)
 
     def test_failure_raises_no_fallback(self):
-        FakeStream.fail = True
+        self.stream.__iter__.side_effect = OllamaError("Timed out")
         with self.assertRaises(OllamaError):
             self.run_propose("hello")
 
@@ -105,21 +85,20 @@ class ProposeTests(unittest.TestCase):
 
     def test_empty_text_creates_no_stream(self):
         self.assertEqual(self.run_propose("   "), [])
-        self.assertEqual(FakeStream.created, 0)
+        self.factory.assert_not_called()
 
     def test_term_equal_to_the_message_is_dropped(self):
-        FakeStream.answer = "- Hello there\n- Kuenstler Beispiel\n"
+        self.stream.__iter__.return_value = ["- Hello there\n- Kuenstler Beispiel\n"]
         self.assertEqual(self.run_propose("hello there"), ["Kuenstler Beispiel"])
 
     def test_stream_is_handed_to_the_caller(self):
         seen = []
-        with mock.patch.object(ollama, "ChatStream", FakeStream):
-            propose_search_terms("http://127.0.0.1:1", "m", "hi", on_stream=seen.append)
+        propose_search_terms("http://127.0.0.1:1", "m", "hi", on_stream=seen.append)
         self.assertEqual(len(seen), 1)
-        self.assertIsInstance(seen[0], FakeStream)
+        self.assertIs(seen[0], self.stream)
 
     def test_long_answer_is_limited(self):
-        FakeStream.answer = "- a1\n- b2\n- c3\n" + "z" * 5000
+        self.stream.__iter__.return_value = ["- a1\n- b2\n- c3\n" + "z" * 5000]
         self.assertEqual(self.run_propose("hi"), ["a1", "b2"])
 
 

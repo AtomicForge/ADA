@@ -1,91 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the chat streaming in ada/ollama.py (throw-away server on 127.0.0.1)."""
 import http.client
-import http.server
 import json
 import socket
 import threading
 import time
 import types
 import unittest
-from contextlib import contextmanager
 from unittest import mock
 
 from ada import ollama
 from ada.ollama import ChatStream, OllamaError
+from local_http import finish, line, reply, send, serve, start
 
 MESSAGES = [{"role": "user", "content": "Hi"}]
-
-
-class _Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"  # like Ollama: chunked answers
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        self.server.requests.append((self.path, self.rfile.read(length)))
-        self.server.behavior(self)
-
-    def log_message(self, *args):  # keep test output quiet
-        pass
-
-
-@contextmanager
-def serve(behavior):
-    """Run a local test server; yields (base_url, list of (path, body))."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.daemon_threads = True
-    server.requests = []
-    server.behavior = behavior
-    # short poll interval, so that shutdown() returns quickly
-    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", server.requests
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def start(handler, chunked=True):
-    handler.send_response(200)
-    handler.send_header("Content-Type", "application/x-ndjson")
-    if chunked:
-        handler.send_header("Transfer-Encoding", "chunked")
-    else:
-        handler.send_header("Connection", "close")  # body ends when we close
-    handler.end_headers()
-    handler.close_connection = True
-    handler.wfile.flush()
-
-
-def send(handler, data, chunked=True):
-    """Send bytes; False if the client has gone away."""
-    if chunked:
-        data = b"%x\r\n%s\r\n" % (len(data), data)
-    try:
-        handler.wfile.write(data)
-        handler.wfile.flush()
-    except OSError:
-        return False
-    return True
-
-
-def finish(handler, chunked=True):
-    if chunked:
-        send(handler, b"0\r\n\r\n", chunked=False)
-
-
-def reply(handler, status, body, headers=()):
-    handler.send_response(status)
-    handler.send_header("Content-Length", str(len(body)))
-    for key, value in headers:
-        handler.send_header(key, value)
-    handler.end_headers()
-    handler.wfile.write(body)
-
-
-def line(text="", done=False):
-    obj = {"model": "m", "message": {"role": "assistant", "content": text}, "done": done}
-    return json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n"
 
 
 def stream_of(url, **kwargs):
