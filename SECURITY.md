@@ -53,9 +53,10 @@ Model answers and web search results are treated as untrusted.
 
 ## Supply chain
 
-- One third-party Python package: `sqlcipher3` 0.6.5, pinned with a hash in `requirements.txt`.
-- Its bundled SQLCipher (4.20.0) is byte for byte identical to the one built from the official source.
-- The Flatpak builds that file again from the official SQLCipher tarball and stops if the checksum differs. Tcl is only a build tool and is not part of the app.
+- The [Flatpak manifest](io.github.AtomicForge.Ada.yaml) installs ADA as Python source with a shell launcher, desktop metadata and PNG/SVG icons. The app includes no model weights or proprietary libraries.
+- The manifest pins SHA-256 hashes for three source archives. Tcl 8.6.18 is a build tool. The build regenerates SQLCipher 4.20.0 from upstream, checks both `sqlite3.c` and `sqlite3.h`, then compiles them into the `sqlcipher3` 0.6.5 Python extension. Pip uses the local sources with package indexes and caches disabled. License texts are under `/app/share/licenses`.
+- The GNOME 51 runtime supplies Python, GTK, libadwaita and OpenSSL. The runtime and SDK receive updates independently, so the manifest alone does not guarantee byte-identical builds. GPU drivers, Ollama, SearXNG and models are external. Check their licenses separately.
+- For releases made with the [publish script](tools/publish-flatpak.sh), use `flatpak remote-info --log REMOTE io.github.AtomicForge.Ada` to find the source commit. A signature identifies the publisher. Independently checking the build still requires reviewing that commit, its dependencies and the build environment.
 
 ## Reporting a vulnerability
 

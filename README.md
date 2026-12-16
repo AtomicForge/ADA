@@ -59,7 +59,7 @@ The fingerprint must be `5E9F 29EB 55AF C45E 9403  D6E0 BCD3 8AF8 6188 E489`.
 
 You need a running Ollama server (default `http://localhost:11434`) that supports the `:local` model suffix. For web search, enable JSON output in SearXNG by adding `json` under `search:` → `formats:` in `settings.yml`.
 
-### Upgrading to 0.3.3
+### Upgrading from 0.3.2
 
 - Keep your existing database and passphrase. ADA uses the same database format.
 - ADA requests local inference on the configured Ollama server. If a chat's model is missing or cloud-based, choose a local model before sending. If Ollama rejects the `:local` suffix, update Ollama. For an additional safeguard, set [`OLLAMA_NO_CLOUD=1`](https://docs.ollama.com/faq#how-do-i-disable-ollama-cloud-features) on the server and restart it.
@@ -73,18 +73,29 @@ The Flatpak has only three permissions: Wayland, network (to reach Ollama and Se
 You need Flatpak with the GNOME 51 runtime and SDK, and `org.flatpak.Builder`:
 
 ```
-flatpak install --user flathub org.gnome.Sdk//51 org.flatpak.Builder
+flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51 org.flatpak.Builder
 flatpak run org.flatpak.Builder --user --install --force-clean build-dir io.github.AtomicForge.Ada.yaml
 flatpak run io.github.AtomicForge.Ada
 ```
 
+### Publishing a signed update (maintainer only)
+
+Review the commit and [release script](tools/publish-flatpak.sh) before running
+`bash tools/publish-flatpak.sh --publish` from the checkout. This requires the
+repository signing key in local GnuPG and Git push access to `AtomicForge/ada-flatpak`.
+The script builds committed files from HEAD, signs locally, checks installation in a
+separate Flatpak directory and pushes the repository to GitHub Pages. It prints the
+working directory under your home folder so you can inspect and remove it afterwards.
+
 ## Run from source and test
 
-You need GTK 4, libadwaita 1 and PyGObject, plus the pinned database binding in a virtual environment:
+You need GTK 4, libadwaita 1, PyGObject, a C compiler, Python and OpenSSL development
+headers, setuptools (69 or newer) and wheel. Use a build environment without Conan
+so the binding links against system OpenSSL.
 
 ```
 python3 -m venv --system-site-packages .venv
-.venv/bin/pip install --require-hashes -r requirements.txt
+.venv/bin/pip install --no-build-isolation --no-deps --no-cache-dir --require-hashes -r requirements.txt
 .venv/bin/python -m unittest discover -s tests
 .venv/bin/python -m ada
 ```
@@ -104,4 +115,4 @@ The tests for networking, storage and rendering run without a display. For the a
 
 GPL-3.0-or-later, see [LICENSE](LICENSE).
 
-ADA uses [sqlcipher3](https://github.com/coleifer/sqlcipher3) (zlib license) and [SQLCipher](https://www.zetetic.net/sqlcipher/) by Zetetic (BSD-style license). The Flatpak builds SQLCipher 4.20.0 from the official source and checks the generated file against a pinned checksum.
+ADA uses [sqlcipher3](https://github.com/coleifer/sqlcipher3) (zlib license) and [SQLCipher](https://www.zetetic.net/sqlcipher/) by Zetetic (BSD-style license). See [Supply chain](SECURITY.md#supply-chain) for the source checks and what the app includes.
