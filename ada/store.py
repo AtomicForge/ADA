@@ -10,6 +10,7 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager, suppress
 
 try:
     from sqlcipher3 import dbapi2 as _db
@@ -154,10 +155,8 @@ class Store:
     def _abort(self, path, new):
         self.close()
         if new:  # do not leave an empty file behind
-            try:
+            with suppress(OSError):
                 os.remove(path)
-            except OSError:
-                pass
 
     def close(self):
         with self._lock:
@@ -165,24 +164,28 @@ class Store:
         if conn is not None:
             conn.close()
 
-    def _run(self, sql, args=(), write=False, one=False, then=None):
-        """Run one statement (and optionally a second one, `then`, in the same
-        transaction), commit if `write`."""
+    @contextmanager
+    def _transaction(self, write=False):
+        """Keep the lock through commit or rollback, including a failed commit."""
         with self._lock:
-            if self._conn is None:
+            conn = self._conn
+            if conn is None:
                 raise StoreError(_MSG_CLOSED)
             try:
-                cur = self._conn.execute(sql, args)
-                rows = cur.fetchone() if one else cur.fetchall()
-                last = cur.lastrowid
-                if then:
-                    self._conn.execute(*then)
+                yield conn
                 if write:
-                    self._conn.commit()
-                return rows, last
+                    conn.commit()
             except _db.Error:
-                self._conn.rollback()
+                conn.rollback()
                 raise StoreError(_MSG_BAD_DATA) from None
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def _run(self, sql, args=(), write=False, one=False):
+        with self._transaction(write) as conn:
+            cur = conn.execute(sql, args)
+            return (cur.fetchone() if one else cur.fetchall()), cur.lastrowid
 
     def create_chat(self, title, model):
         now = time.time()
@@ -205,10 +208,11 @@ class Store:
         if role not in ROLES:
             raise StoreError(_MSG_BAD_DATA)
         now = time.time()
-        _, msg_id = self._run("INSERT INTO messages (chat_id, role, content, created) VALUES (?, ?, ?, ?)",
-                              (chat_id, role, _text(content, MAX_MESSAGE, empty_ok=True), now), write=True,
-                              then=("UPDATE chats SET updated = ? WHERE id = ?", (now, chat_id)))
-        return msg_id
+        with self._transaction(write=True) as conn:
+            cur = conn.execute("INSERT INTO messages (chat_id, role, content, created) VALUES (?, ?, ?, ?)",
+                               (chat_id, role, _text(content, MAX_MESSAGE, empty_ok=True), now))
+            conn.execute("UPDATE chats SET updated = ? WHERE id = ?", (now, chat_id))
+            return cur.lastrowid
 
     def get_messages(self, chat_id):
         """[{"role", "content"}] oldest first, ready for ollama.ChatStream."""
@@ -216,13 +220,8 @@ class Store:
         return [{"role": r, "content": c} for r, c in rows]
 
     def get_memories(self):
-        with self._lock:
-            if self._conn is None:
-                raise StoreError(_MSG_CLOSED)
-            try:
-                return _read_memories(self._conn)
-            except _db.Error:
-                raise StoreError(_MSG_BAD_DATA) from None
+        with self._transaction() as conn:
+            return _read_memories(conn)
 
     def get_memory(self):
         return self.get_memories().notes
@@ -242,28 +241,19 @@ class Store:
             _text(notes, MAX_MEMORY, empty_ok=True)
         if base is not None:
             _text(base, MAX_BASE, empty_ok=True)
-        with self._lock:
-            conn = self._conn
-            if conn is None:
-                raise StoreError(_MSG_CLOSED)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                current = _read_memories(conn)
-                if expected and (current.notes, current.base) != (expected.notes, expected.base):
-                    conn.rollback()
-                    raise StoreError("Memory changed. Reopen Memory before saving your edits.")
-                if notes is not None and notes != current.notes:
-                    conn.execute("UPDATE memory SET text=? WHERE id=1", (notes,))
-                    if not current.covered or not notes.startswith(current.notes[:current.covered]):
-                        discard_summary = True
-                if discard_summary:
-                    conn.execute("DELETE FROM meta WHERE key='memory:summary'")
-                if base is not None and base != current.base:
-                    conn.execute("INSERT OR REPLACE INTO meta VALUES ('memory:base', ?)", (base,))
-                conn.commit()
-            except _db.Error:
-                conn.rollback()
-                raise StoreError(_MSG_BAD_DATA) from None
+        with self._transaction(write=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = _read_memories(conn)
+            if expected and (current.notes, current.base) != (expected.notes, expected.base):
+                raise StoreError("Memory changed. Reopen Memory before saving your edits.")
+            if notes is not None and notes != current.notes:
+                conn.execute("UPDATE memory SET text=? WHERE id=1", (notes,))
+                if not current.covered or not notes.startswith(current.notes[:current.covered]):
+                    discard_summary = True
+            if discard_summary:
+                conn.execute("DELETE FROM meta WHERE key='memory:summary'")
+            if base is not None and base != current.base:
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('memory:base', ?)", (base,))
 
     def save_summary(self, snapshot, covered, summary):
         """Only the disposable cache is writable here, never the originals or the profile."""
