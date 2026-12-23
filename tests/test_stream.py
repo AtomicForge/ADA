@@ -146,7 +146,7 @@ class StreamContentTests(unittest.TestCase):
         self.assertEqual(parts, ["Hi"])
 
     def test_only_role_and_content_are_sent(self):
-        messages = [{"role": "user", "content": "Hi", "images": ["AAA"], "x": 1}]
+        messages = [{"role": "user", "content": "Hi", "tool_calls": ["AAA"], "x": 1}]
 
         def behavior(h):
             start(h)

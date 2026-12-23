@@ -17,6 +17,7 @@ try:
 except ImportError:  # pragma: no cover
     _db = None
 
+from ada.images import MAX_IMAGES, ImageError, check_image
 from ada.memory import MAX_BASE, MAX_NOTES, MAX_SUMMARY, Memories
 
 MIN_PASSPHRASE = 12
@@ -29,7 +30,10 @@ ROLES = ("user", "assistant", "system")
 SETTINGS = ("ollama_url", "searxng_url", "ollama_http_ok", "searxng_http_ok",
             "web_search", "auto_memory", "answer_length", "zoom", "answer_font")
 MAX_SETTING = 500
-_SCHEMA_VERSION = 1
+MAX_ATTACHMENTS = 4  # images and documents together, per message
+MAX_NAME = 100  # shown file name
+MAX_DOC_CHARS = 40_000  # extracted document text, all documents of one message together
+_SCHEMA_VERSION = 2
 
 _MSG_NO_CIPHER = "SQLCipher is missing or not active. ADA does not store anything unencrypted."
 _MSG_BAD_PASSPHRASE = f"The passphrase must be {MIN_PASSPHRASE} to {MAX_PASSPHRASE} characters long."
@@ -51,6 +55,17 @@ CREATE TABLE messages (
 CREATE INDEX messages_chat ON messages(chat_id, id);
 CREATE TABLE memory (id INTEGER PRIMARY KEY CHECK (id = 1), text TEXT NOT NULL);
 """
+# Schema 2: files the owner attached to a message (an image, or the text taken from a document).
+# They live only here, inside the encrypted database, and go away with the message.
+_ATTACHMENTS = """
+CREATE TABLE attachments (
+    id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('image', 'document')),
+    name TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+CREATE INDEX attachments_message ON attachments(message_id, id);
+"""
+_MIGRATE_2 = "BEGIN;" + _ATTACHMENTS + "UPDATE meta SET value = '2' WHERE key = 'schema'; COMMIT;"
 
 
 class StoreError(Exception):
@@ -78,6 +93,45 @@ def _text(value, limit, empty_ok=False):
     except UnicodeEncodeError:
         raise StoreError(_MSG_BAD_DATA) from None
     return value
+
+
+def _attachments(items):
+    """Check what the owner attached: [{"kind": "image" | "document", "name": str, "data": bytes}].
+    Returns [(kind, name, mime, data)]. An image is judged by its first bytes, a document is
+    already extracted UTF-8 text."""
+    if not isinstance(items, (list, tuple)) or len(items) > MAX_ATTACHMENTS:
+        raise StoreError(_MSG_BAD_DATA)
+    checked, images, chars = [], 0, 0
+    for item in items:
+        if not isinstance(item, dict):
+            raise StoreError(_MSG_BAD_DATA)
+        kind, name, data = item.get("kind"), item.get("name", ""), item.get("data")
+        if not isinstance(data, (bytes, bytearray)) or not data or not isinstance(name, str) \
+                or not name.isprintable():
+            raise StoreError(_MSG_BAD_DATA)
+        _text(name, MAX_NAME, empty_ok=True)
+        data = bytes(data)
+        if kind == "image":
+            images += 1
+            if images > MAX_IMAGES:
+                raise StoreError(_MSG_BAD_DATA)
+            try:
+                mime = check_image(data)
+            except ImageError as exc:
+                raise StoreError(str(exc)) from None
+        elif kind == "document":
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise StoreError(_MSG_BAD_DATA) from None
+            chars += len(_text(text, MAX_DOC_CHARS))
+            if chars > MAX_DOC_CHARS:
+                raise StoreError(_MSG_BAD_DATA)
+            mime = "text/plain"
+        else:
+            raise StoreError(_MSG_BAD_DATA)
+        checked.append((kind, name, mime, data))
+    return checked
 
 
 def _valid_summary(summary):
@@ -134,7 +188,7 @@ class Store:
             conn.execute("PRAGMA temp_store = MEMORY")  # temporary files are not encrypted
             tables = conn.execute("SELECT name FROM sqlite_master").fetchall()  # fails if the key is wrong
             if new:  # one transaction: all or nothing
-                conn.executescript("BEGIN;" + _SCHEMA
+                conn.executescript("BEGIN;" + _SCHEMA + _ATTACHMENTS
                                    + f"INSERT INTO meta VALUES ('schema', '{_SCHEMA_VERSION}');"
                                    + "INSERT INTO memory VALUES (1, ''); COMMIT;")
             else:
@@ -142,9 +196,12 @@ class Store:
                 if not {"meta", "chats", "messages", "memory"} <= names:
                     raise StoreError(_MSG_WRONG)
                 row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-                if not row or row[0] != str(_SCHEMA_VERSION) \
+                if not row or row[0] not in ("1", str(_SCHEMA_VERSION)) \
+                        or (row[0] != "1" and "attachments" not in names) \
                         or not conn.execute("SELECT 1 FROM memory WHERE id = 1").fetchone():
                     raise StoreError(_MSG_WRONG)
+                if row[0] == "1":  # a database from before attachments: one transaction, all or nothing
+                    conn.executescript(_MIGRATE_2)
         except StoreError:
             self._abort(path, new)
             raise
@@ -204,13 +261,23 @@ class Store:
     def delete_chat(self, chat_id):
         self._run("DELETE FROM chats WHERE id = ?", (chat_id,), write=True)
 
-    def add_message(self, chat_id, role, content):
+    def add_message(self, chat_id, role, content, attachments=()):
+        """Save a message. Only the owner's messages (role "user") can have attachments
+        (see `_attachments`); the message, its attachments and the chat's timestamp are saved
+        together or not at all."""
         if role not in ROLES:
+            raise StoreError(_MSG_BAD_DATA)
+        content = _text(content, MAX_MESSAGE, empty_ok=True)
+        items = _attachments(attachments) if attachments else []
+        if items and role != "user":
             raise StoreError(_MSG_BAD_DATA)
         now = time.time()
         with self._transaction(write=True) as conn:
             cur = conn.execute("INSERT INTO messages (chat_id, role, content, created) VALUES (?, ?, ?, ?)",
-                               (chat_id, role, _text(content, MAX_MESSAGE, empty_ok=True), now))
+                               (chat_id, role, content, now))
+            for kind, name, mime, data in items:
+                conn.execute("INSERT INTO attachments (message_id, kind, name, mime, data) VALUES (?, ?, ?, ?, ?)",
+                             (cur.lastrowid, kind, name, mime, data))
             conn.execute("UPDATE chats SET updated = ? WHERE id = ?", (now, chat_id))
             return cur.lastrowid
 
@@ -218,6 +285,38 @@ class Store:
         """[{"role", "content"}] oldest first, ready for ollama.ChatStream."""
         rows, _ = self._run("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))
         return [{"role": r, "content": c} for r, c in rows]
+
+    def list_messages(self, chat_id):
+        """For showing a chat: [{"id", "role", "content", "attachments": [{"id", "kind", "name", "mime"}]}],
+        oldest first. The attachments' data is not read here (see get_attachment)."""
+        rows, _ = self._run("SELECT id, role, content FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))
+        found, _ = self._run("SELECT a.message_id, a.id, a.kind, a.name, a.mime FROM attachments a "
+                             "JOIN messages m ON m.id = a.message_id WHERE m.chat_id = ? ORDER BY a.id", (chat_id,))
+        by_message = {}
+        for message_id, att_id, kind, name, mime in found:
+            by_message.setdefault(message_id, []).append({"id": att_id, "kind": kind, "name": name, "mime": mime})
+        return [{"id": i, "role": r, "content": c, "attachments": by_message.get(i, [])} for i, r, c in rows]
+
+    def get_attachment(self, attachment_id):
+        """{"kind", "name", "mime", "data"} of one attachment, or StoreError if there is none."""
+        row, _ = self._run("SELECT kind, name, mime, data FROM attachments WHERE id = ?", (attachment_id,), one=True)
+        if row is None:
+            raise StoreError(_MSG_BAD_DATA)
+        return {"kind": row[0], "name": row[1], "mime": row[2], "data": bytes(row[3])}
+
+    def get_messages_full(self, chat_id):
+        """The chat for one request to the model: [{"role", "content", "images": [bytes],
+        "documents": [(name, text)]}], oldest first. See attach.to_request."""
+        rows, _ = self._run("SELECT id, role, content FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))
+        found, _ = self._run("SELECT a.message_id, a.kind, a.name, a.data FROM attachments a "
+                             "JOIN messages m ON m.id = a.message_id WHERE m.chat_id = ? ORDER BY a.id", (chat_id,))
+        out = {i: {"role": r, "content": c, "images": [], "documents": []} for i, r, c in rows}
+        for message_id, kind, name, data in found:
+            if kind == "image":
+                out[message_id]["images"].append(bytes(data))
+            else:
+                out[message_id]["documents"].append((name, bytes(data).decode("utf-8", "replace")))
+        return [out[i] for i, _, _ in rows]
 
     def get_memories(self):
         with self._transaction() as conn:

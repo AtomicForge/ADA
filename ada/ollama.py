@@ -3,6 +3,7 @@
 
 No GTK imports here, so this module can be tested without a display.
 """
+import base64
 import datetime
 import http.client
 import ipaddress
@@ -14,6 +15,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from ada.images import MAX_IMAGE_BYTES, MAX_IMAGES
 
 DEFAULT_URL = "http://localhost:11434"
 DEFAULT_TIMEOUT = 10.0
@@ -190,9 +193,13 @@ def parse_models(raw):
     return sorted(name for name, local in names.items() if local not in remote)
 
 
-def get_bytes(url, timeout, error_type):
-    """Bounded GET for model lists and search. One blocked read can add one timeout."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+def get_bytes(url, timeout, error_type, body=None):
+    """Bounded GET (or POST with a JSON body) for model lists, model details and search.
+    One blocked read can add one timeout."""
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=body, headers=headers)
     deadline = time.monotonic() + timeout
     body = bytearray()
     try:
@@ -222,6 +229,22 @@ def list_models(base_url, timeout=DEFAULT_TIMEOUT):
     return parse_models(get_bytes(url, timeout, OllamaError))
 
 
+def model_has_vision(base_url, model, timeout=DEFAULT_TIMEOUT):
+    """True if Ollama says this model can look at images (POST /api/show, "vision" among its
+    capabilities). Any problem gives False: then no image is sent. Blocking: call it from a
+    background thread."""
+    local = _local_model(model)
+    if not local:
+        return False
+    try:
+        raw = get_bytes(validate_url(base_url) + "/api/show", timeout, OllamaError,
+                        body=json.dumps({"model": local}).encode("utf-8"))
+        capabilities = json.loads(raw.decode("utf-8")).get("capabilities")
+    except (OllamaError, ValueError, RecursionError, AttributeError):
+        return False
+    return isinstance(capabilities, list) and "vision" in capabilities
+
+
 def _server_message(text):
     """Text from the server, made safe to show: printable only, shortened."""
     text = "".join(c for c in text if c.isprintable())[:200]
@@ -239,14 +262,30 @@ def _error_from_body(raw, status):
     return OllamaError.http_message(status)
 
 
+def _images_ok(images):
+    """Base64 text of at most MAX_IMAGES images, each at most MAX_IMAGE_BYTES."""
+    if not isinstance(images, list) or not 0 < len(images) <= MAX_IMAGES:
+        return False
+    for image in images:
+        if not isinstance(image, str) or len(image) > MAX_IMAGE_BYTES * 4 // 3 + 8:
+            return False
+        try:
+            if not 0 < len(base64.b64decode(image, validate=True)) <= MAX_IMAGE_BYTES:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def _clean_chat_input(messages):
-    """Keep only the role and content of each message."""
+    """Keep only the role and content of each message, and the images of the owner's messages."""
     if not isinstance(messages, list) or not messages or not all(
         isinstance(m, dict) and m.get("role") in _ROLES and isinstance(m.get("content"), str)
+        and ("images" not in m or (m["role"] == "user" and _images_ok(m["images"])))
         for m in messages
     ):
         raise OllamaError(_MSG_BAD_REQUEST)
-    return [{"role": m["role"], "content": m["content"]} for m in messages]
+    return [{k: m[k] for k in ("role", "content", "images") if k in m} for m in messages]
 
 
 def _parse_chat_line(line):
