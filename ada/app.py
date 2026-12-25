@@ -202,7 +202,7 @@ textview.chat, textview.chat text { background: none; }
 .blurred { filter: blur(8px); }
 """
 ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
-SERIF_FONTS = '"Noto Serif", "Source Serif 4", "DejaVu Serif", serif'  # free fonts; the first one installed is used
+SERIF_FONTS = '"Source Serif 4", "Noto Serif", "DejaVu Serif", serif'  # free fonts; the first one installed is used
 _zoom_css = None
 _chat_look = {"percent": 100, "serif": False}
 
@@ -1218,7 +1218,7 @@ class SettingsDialog(Adw.Dialog):
         self._ollama = Gtk.Entry(text=store.get_setting("ollama_url") or DEFAULT_URL)
         self._searx = Gtk.Entry(text=store.get_setting("searxng_url"), placeholder_text="empty = no web search")
         self._font = Gtk.DropDown(model=Gtk.StringList.new(["Sans serif", "Serif"]),
-                                  selected=1 if store.get_setting("answer_font") == "serif" else 0)
+                                  selected=0 if store.get_setting("answer_font") == "sans" else 1)
         self._auto = Gtk.CheckButton(label="Update memory automatically",
                                      active=store.get_setting("auto_memory") != "0")
         self._status = Gtk.Label(xalign=0, wrap=True)
@@ -1381,7 +1381,7 @@ class Window(Adw.ApplicationWindow):
         saved = _preference(store, "zoom")
         percent = int(saved) if saved in map(str, ZOOM_STEPS) else 100
         self._zoom = ZOOM_STEPS.index(percent)
-        _set_chat_look(percent=percent, serif=_preference(store, "answer_font") == "serif")
+        _set_chat_look(percent=percent, serif=_preference(store, "answer_font") != "sans")
         self._wheel = 0.0
         self._split = Adw.OverlaySplitView(show_sidebar=True)
         toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (Ctrl+S)")
