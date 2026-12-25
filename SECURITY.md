@@ -38,6 +38,13 @@ Model answers and web search results are treated as untrusted.
 - Other automatic proposals use your newest message and up to 4,000 characters of ordinary notes to reduce duplicates. ADA can append up to five short lines per answer. Saving a manual edit or disabling automatic updates cancels pending automatic proposals and summaries.
 - Summary requests contain up to 8,000 characters of older ordinary notes, possibly including the previous summary. They exclude the separate profile and chat history. Information you also put in ordinary notes can be included. ADA checks source coverage, numbers, selected units, negations and word overlap. These checks cannot guarantee accuracy. Failed attempts leave the originals intact. Editing summarized source text invalidates the cached summary.
 
+## Attachments
+
+- Only PNG, JPEG and WebP images chosen in the file dialog are accepted, checked by their first bytes, at most 5 MB and 4 per message. The Flatpak gets access to the chosen files only, through the file portal.
+- ADA stores them only inside the encrypted database. Deleting the chat deletes them.
+- Images of the newest message that has images are sent to your Ollama server, again with each follow-up, if the model can read them. They are not used for memory, chat titles or search terms.
+- Showing a picture decodes it with the image libraries of your system or the GNOME runtime. A flaw there could be triggered by a crafted file, so only attach files you trust.
+
 ## Network
 
 - ADA uses your configured Ollama and SearXNG addresses and ignores redirects and environment proxies. “Find automatically” checks fixed localhost addresses. Its SearXNG check submits the test query `ada`, which the search service can forward to search engines.

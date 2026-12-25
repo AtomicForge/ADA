@@ -14,6 +14,7 @@
     <ul>
       <li>Chats with live streaming answers and a stop button</li>
       <li>A memory that carries notes about you across all chats; you can read and edit it at any time</li>
+      <li>Image attachments for models that can read images</li>
       <li>Optional web search through your own SearXNG server</li>
       <li>Automatic detection of Ollama and SearXNG on this computer</li>
     </ul>
@@ -42,6 +43,12 @@
     <display_length compare="ge">360</display_length>
   </requires>
   <releases>
+    <release version="0.4.0" date="2026-12-25">
+      <description>
+        <p>Attach PNG, JPEG and WebP images to a message for models that can read them, and click a picture to see it bigger. Answers use a serif font by default. Long answers are no longer cut off at the bottom.</p>
+        <p>The database format changes on first start. Older versions cannot open it afterwards, so back it up first.</p>
+      </description>
+    </release>
     <release version="0.3.4" date="2026-12-15">
       <description>
         <p>ADA shows its installed version on the unlock screen and in Settings.</p>

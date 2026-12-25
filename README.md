@@ -17,6 +17,8 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 - **Quote** part of an answer: select text, right-click, choose Quote, and your next message starts with it
 - **Text size:** hold `Ctrl` and turn the mouse wheel, or `Ctrl`+`+`, `Ctrl`+`-`, `Ctrl`+`0` (saved)
 - **Answer length:** Compact, Medium or Detailed
+- **Images:** attach up to 4 PNG, JPEG or WebP files (5 MB each) with the paperclip button, if the model can read images; click a picture to see it bigger
+- Answers use a serif font (Source Serif 4 if installed, otherwise another serif font); Settings can switch to sans serif
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
 - Chat list: new, rename, delete
 - **Encrypted storage** for chats, titles, memory and settings
@@ -59,9 +61,13 @@ The fingerprint must be `5E9F 29EB 55AF C45E 9403  D6E0 BCD3 8AF8 6188 E489`.
 
 You need a running Ollama server (default `http://localhost:11434`) that supports the `:local` model suffix. For web search, enable JSON output in SearXNG by adding `json` under `search:` → `formats:` in `settings.yml`.
 
-### Upgrading from 0.3.2
+### Upgrading to 0.4.0
 
-- Keep your existing database and passphrase. ADA uses the same database format.
+- **Back up your database first.** 0.4.0 changes its format on the first start, and older versions cannot open it afterwards. Close ADA, then copy the folder `~/.var/app/io.github.AtomicForge.Ada/data/ada/`.
+- Your passphrase stays the same.
+
+### Upgrading from 0.3.2 or older
+
 - ADA requests local inference on the configured Ollama server. If a chat's model is missing or cloud-based, choose a local model before sending. If Ollama rejects the `:local` suffix, update Ollama. For an additional safeguard, set [`OLLAMA_NO_CLOUD=1`](https://docs.ollama.com/faq#how-do-i-disable-ollama-cloud-features) on the server and restart it.
 - If you use HTTP over a private network, open **Settings** and save the addresses again. Use HTTPS where possible. ADA requires confirmation before using unencrypted HTTP outside loopback.
 - Changing either service address stops the current response. Sending another message in an existing chat shares its history with the newly selected Ollama server.
@@ -106,7 +112,7 @@ The tests for networking, storage and rendering run without a display. For the a
 
 - A forgotten passphrase cannot be recovered. This is by design.
 - No passphrase change, no export, no automatic lock after inactivity.
-- No file or image upload yet (planned).
+- No document upload yet (planned: `.docx` and `.odt`).
 - With web search on, the short search terms you confirm are sent to your SearXNG, which forwards them to its search engines, and the engines see your home IP address. Check the terms for personal details before you confirm. The proposal is an extra model call, so the answer starts later. ADA does not show the source URLs under the answer yet.
 - Models can cut an answer when their context window is small. There is no context-size setting yet.
 - Python cannot reliably wipe the passphrase or chat text from memory, so incognito chats are not protected against memory forensics.
