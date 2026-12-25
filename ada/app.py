@@ -675,6 +675,8 @@ class ChatPage(Gtk.Box):
         """A TextView for one answer. With a text (old chat): formatted, with a Copy button."""
         view = Gtk.TextView(editable=False, cursor_visible=False, left_margin=6, right_margin=6,
                             wrap_mode=Gtk.WrapMode.WORD_CHAR, css_classes=["chat"])
+        # GTK measures the text later and does not always ask for the new height itself (last lines hidden).
+        view.get_vadjustment().connect("notify::upper", lambda *_: GLib.idle_add(view.queue_resize))
         self._view, self._buffer = view, view.get_buffer()
         _make_tags(self._buffer)
         self._attach_quote(view)

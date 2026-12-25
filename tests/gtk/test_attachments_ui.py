@@ -4,6 +4,7 @@ import base64
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -96,6 +97,19 @@ class AttachmentUiTests(unittest.TestCase):
         self.page._viewing = True
         self.page._open_viewer(None, "broken.png")  # a picture that cannot be shown: nothing opens
         self.assertFalse(self.page._viewing)
+
+    def test_answers_are_as_high_as_their_text(self):
+        self.window.set_default_size(700, 600)
+        self.window.present()
+        view = self.page._add_answer("A long answer that needs several lines. " * 12)
+        context = app.GLib.MainContext.default()
+        for size in (app.ZOOM_STEPS.index(100), len(app.ZOOM_STEPS) - 1):
+            self.window._set_zoom(size)
+            end = time.monotonic() + 0.6
+            while time.monotonic() < end:
+                context.iteration(False)
+            last = view.get_iter_location(view.get_buffer().get_end_iter())
+            self.assertGreaterEqual(view.get_height(), last.y + last.height)
 
     def test_paperclip_needs_a_model_that_can_see(self):
         self.assertFalse(self.page._attach.get_sensitive())
