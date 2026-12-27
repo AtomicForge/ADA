@@ -17,7 +17,7 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 - **Quote** part of an answer: select text, right-click, choose Quote, and your next message starts with it
 - **Text size:** hold `Ctrl` and turn the mouse wheel, or `Ctrl`+`+`, `Ctrl`+`-`, `Ctrl`+`0` (saved)
 - **Answer length:** Compact, Medium or Detailed
-- **Images:** attach up to 4 PNG, JPEG or WebP files (5 MB each) with the paperclip button, if the model can read images; click a picture to see it bigger
+- **Images:** attach up to 4 PNG, JPEG or WebP files (5 MB each) with the paperclip button or paste them with Ctrl+V, if the model can read images; click a picture to see it bigger
 - Answers use a serif font (Source Serif 4 if installed, otherwise another serif font); Settings can switch to sans serif
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
 - Chat list: new, rename, delete

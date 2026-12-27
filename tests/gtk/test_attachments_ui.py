@@ -111,6 +111,94 @@ class AttachmentUiTests(unittest.TestCase):
             last = view.get_iter_location(view.get_buffer().get_end_iter())
             self.assertGreaterEqual(view.get_height(), last.y + last.height)
 
+    def pump(self, seconds=0.5):
+        context = app.GLib.MainContext.default()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            context.iteration(False)
+
+    def test_enter_sends_and_shift_enter_does_not(self):
+        send = mock.Mock()
+        field = app.MessageInput(send, lambda _: False)
+        field.set_text("a\nb")
+        self.assertEqual(field.get_text(), "a\nb")
+        shift, none = app.Gdk.ModifierType.SHIFT_MASK, app.Gdk.ModifierType(0)
+        self.assertFalse(field._on_key(None, app.Gdk.KEY_Return, 0, shift, send))
+        send.assert_not_called()
+        self.assertTrue(field._on_key(None, app.Gdk.KEY_Return, 0, none, send))
+        self.assertTrue(field._on_key(None, app.Gdk.KEY_KP_Enter, 0, none, send))
+        self.assertEqual(send.call_count, 2)
+
+    def test_the_message_field_grows_up_to_a_limit(self):
+        self.window.present()
+        heights = []
+        for lines in (1, 4, 60):
+            self.page._entry.set_text("x\n" * (lines - 1) + "x")
+            self.pump()
+            heights.append(self.page._entry.get_height())
+        self.assertLess(heights[0], heights[1])
+        self.assertLess(heights[1], heights[2])
+        self.assertLessEqual(heights[2], 210)
+
+    def test_a_pasted_picture_passes_the_same_checks_as_a_file(self):
+        self.window.present()
+        self.vision()
+        pixbuf = app.GdkPixbuf.Pixbuf.new(app.GdkPixbuf.Colorspace.RGB, False, 8, 30, 20)
+        pixbuf.fill(0x3070c0ff)
+        clipboard = self.window.get_clipboard()
+        clipboard.set(app.Gdk.Texture.new_for_pixbuf(pixbuf))
+        self.workers.reset_mock()
+        self.assertTrue(self.page._paste_images(clipboard))
+        self.pump()
+        texture = self.workers.call_args.kwargs["args"][0]
+        self.page._read_picture(texture)
+        self.pump()
+        self.assertEqual([f["name"] for f in self.page._files], ["pasted.png"])
+        self.assertTrue(self.page._files[0]["data"].startswith(b"\x89PNG"))
+
+    def test_a_picture_from_another_program_is_recognised_by_its_file_type(self):
+        self.vision()
+        pixbuf = app.GdkPixbuf.Pixbuf.new(app.GdkPixbuf.Colorspace.RGB, False, 8, 9, 7)
+        png = app.Gdk.Texture.new_for_pixbuf(pixbuf).save_to_png_bytes()
+        clipboard = self.window.get_clipboard()
+        clipboard.set_content(app.Gdk.ContentProvider.new_for_bytes("image/png", png))
+        self.workers.reset_mock()
+        self.assertTrue(self.page._paste_images(clipboard))
+        self.pump()
+        self.assertEqual(self.workers.call_args.kwargs["args"][0].get_width(), 9)
+
+    def test_pasting_text_stays_normal_and_pictures_need_a_model_that_can_see(self):
+        clipboard = self.window.get_clipboard()
+        clipboard.set("just text")
+        self.assertFalse(self.page._paste_images(clipboard))
+        pixbuf = app.GdkPixbuf.Pixbuf.new(app.GdkPixbuf.Colorspace.RGB, False, 8, 3, 3)
+        clipboard.set(app.Gdk.Texture.new_for_pixbuf(pixbuf))
+        self.vision(value=False)
+        self.workers.reset_mock()
+        self.assertTrue(self.page._paste_images(clipboard))
+        self.assertIn("cannot read images", self.page._status.get_text())
+        self.workers.assert_not_called()
+
+    def test_a_copied_web_address_is_never_loaded(self):
+        clipboard = mock.Mock()
+        clipboard.read_value_finish.return_value.get_files.return_value = [
+            app.Gio.File.new_for_uri("https://example.org/a.png")]
+        self.workers.reset_mock()
+        self.page._pasted_files(clipboard, None)
+        self.workers.assert_not_called()
+        clipboard.read_texture_async.assert_called_once()
+
+    def test_a_click_into_a_long_answer_does_not_scroll(self):
+        self.window.set_default_size(700, 600)
+        self.window.present()
+        view = self.page._add_answer("Many words to fill the window. " * 300)
+        self.pump()
+        adjustment = self.page._scroll.get_vadjustment()
+        adjustment.set_value(0)
+        view.grab_focus()
+        self.pump()
+        self.assertEqual(adjustment.get_value(), 0)
+
     def test_paperclip_needs_a_model_that_can_see(self):
         self.assertFalse(self.page._attach.get_sensitive())
         self.vision(value=False)

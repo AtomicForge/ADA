@@ -13,7 +13,7 @@ from pathlib import Path
 # ada.store must be imported BEFORE gi: once GTK has loaded the system's plain
 # SQLite library, sqlcipher3 would silently use it and encrypt nothing.
 from ada.attach import to_request
-from ada.images import (MAX_IMAGE_BYTES, MAX_IMAGES, MIME_TYPES, MSG_BIG, ImageError,  # isort: skip
+from ada.images import (MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PIXELS, MIME_TYPES, MSG_BIG, ImageError,  # isort: skip
                         check_image)
 from ada.render import parse as parse_markdown
 from ada.store import (MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MIN_PASSPHRASE, Store,  # isort: skip
@@ -200,6 +200,11 @@ textview.chat, textview.chat text { background: none; }
                  border-left: 3px solid alpha(@accent_fg_color, 0.5); }
 .thumb { border-radius: 8px; background-color: alpha(currentColor, 0.12); }
 .blurred { filter: blur(8px); }
+.message-input { background-color: alpha(currentColor, 0.1); border-radius: 9px; min-height: 34px;
+                 outline: 2px solid transparent; outline-offset: -2px; }
+.message-input:focus-within { outline-color: alpha(@accent_color, 0.5); }
+.message-input:disabled { opacity: 0.5; }
+.message-input textview, .message-input textview text { background: none; }
 """
 ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
 SERIF_FONTS = '"Source Serif 4", "Noto Serif", "DejaVu Serif", serif'  # free fonts; the first one installed is used
@@ -245,6 +250,48 @@ def _endpoint(store, service, default=""):
     if requires_https(url) or (needs_plaintext_warning(url) and store.get_setting(service + "_http_ok") != url):
         raise StoreError("Review the unencrypted address in Settings before connecting.")
     return url
+
+
+class MessageInput(Gtk.Overlay):
+    """The message field: grows with the text, then scrolls. Enter sends, Shift+Enter starts a new line."""
+
+    def __init__(self, send, paste):
+        super().__init__(hexpand=True)
+        self.view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, top_margin=8,
+                                 bottom_margin=8, left_margin=10, right_margin=10)
+        self._buffer = self.view.get_buffer()
+        self.set_child(Gtk.ScrolledWindow(child=self.view, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                          vscrollbar_policy=Gtk.PolicyType.EXTERNAL,  # no minimum height
+                                          propagate_natural_height=True, max_content_height=200,
+                                          css_classes=["message-input"]))
+        hint = Gtk.Label(label="Message", xalign=0, halign=Gtk.Align.START, margin_start=10,
+                         can_target=False, css_classes=["dim-label"])
+        self.add_overlay(hint)
+        self._buffer.connect("changed", lambda buffer: hint.set_visible(not buffer.get_char_count()))
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key, send)
+        self.view.add_controller(keys)
+        self.view.connect("paste-clipboard", lambda view: paste(view.get_clipboard())
+                          and view.stop_emission_by_name("paste-clipboard"))
+
+    def _on_key(self, _controller, keyval, _code, state, send):
+        if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) or state & Gdk.ModifierType.SHIFT_MASK:
+            return False
+        send()
+        return True
+
+    def get_text(self):
+        return self._buffer.get_text(*self._buffer.get_bounds(), False)
+
+    def set_text(self, text):
+        self._buffer.set_text(text)
+
+    def add_text(self, text):
+        self._buffer.insert(self._buffer.get_end_iter(), text)
+        self._buffer.place_cursor(self._buffer.get_end_iter())
+
+    def grab_focus(self):
+        return self.view.grab_focus()
 
 
 class Request:
@@ -333,6 +380,8 @@ class ChatPage(Gtk.Box):
         if incognito:
             self.append(Gtk.Label(label="Incognito: this chat is not saved and does not use or change the memory.",
                                   xalign=0, wrap=True, css_classes=["dim-label"]))
+        # GTK would otherwise jump to the start or end of an answer as soon as you click into it.
+        self._scroll.get_child().set_scroll_to_focus(False)
         self.append(self._scroll)
         if chat_id is not None:  # an old chat opens at its end
             self.to_end(1500)
@@ -351,8 +400,7 @@ class ChatPage(Gtk.Box):
         self._search = Gtk.CheckButton(label="Web search",
                                        tooltip_text="The model proposes short search terms, you confirm them. "
                                                     "Applies to all messages until you turn it off")
-        self._entry = Gtk.Entry(hexpand=True, placeholder_text="Message")
-        self._entry.connect("activate", self._send)
+        self._entry = MessageInput(self._send, self._paste_images)
         self._button = _button(lambda _: self.stop() if self._busy else self._send(),
                                label="Send", css_classes=["suggested-action"])
         self._quote_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=3, margin_top=8, margin_bottom=8,
@@ -368,6 +416,8 @@ class ChatPage(Gtk.Box):
         self._attach = _button(self._choose_files, icon_name="mail-attachment-symbolic", sensitive=False,
                                css_classes=["flat"], tooltip_text="Attach images")
         self._dropdown.connect("notify::selected", lambda *_: GLib.idle_add(self._check_vision))
+        for widget in (self._dropdown, self._length, self._search, self._attach, self._button):
+            widget.set_valign(Gtk.Align.END)  # they keep their height while the message field grows
         self.append(_row(self._dropdown, self._length, self._search, self._attach, self._entry, self._button))
         self.reload()
         self._search.set_active(bool(self._searx_url) and _preference(store, "web_search") == "1")
@@ -376,7 +426,7 @@ class ChatPage(Gtk.Box):
 
     def focus_input(self):
         if not self._closed and self.get_root():  # An idle callback can outlive its chat.
-            self._entry.grab_focus_without_selecting()
+            self._entry.grab_focus()
 
     def type_char(self, code):
         """A key was pressed while the input line was not in focus: move the
@@ -384,8 +434,7 @@ class ChatPage(Gtk.Box):
         if self._busy or code == 0 or not chr(code).isprintable():
             return False
         self.focus_input()
-        self._entry.set_text(self._entry.get_text() + chr(code))
-        self._entry.set_position(-1)
+        self._entry.add_text(chr(code))
         return True
 
     @property
@@ -520,6 +569,58 @@ class ChatPage(Gtk.Box):
         self._attach.set_tooltip_text(
             "Attach images" if state is True else
             "This model cannot read images" if state is False else "Checking if the model can read images …")
+
+    def _paste_images(self, clipboard):
+        """Ctrl+V with a picture or copied files in the clipboard. False: paste as text."""
+        formats = clipboard.get_formats().union_deserialize_gtypes()  # other apps only name file types
+        files = formats.contain_gtype(Gdk.FileList)
+        if not files and (formats.contain_gtype(GObject.TYPE_STRING) or not (
+                formats.contain_gtype(Gdk.Texture) or formats.contain_gtype(Gdk.MemoryTexture))):
+            return False
+        if self._vision.get((self._url, self.model())) is not True:
+            self._status.set_text("This model cannot read images.")
+        elif len(self._files) >= MAX_IMAGES:
+            self._status.set_text(f"At most {MAX_IMAGES} images per message.")
+        elif files:
+            clipboard.read_value_async(Gdk.FileList, GLib.PRIORITY_DEFAULT, None, self._pasted_files)
+        else:
+            clipboard.read_texture_async(None, self._pasted_picture)
+        return True
+
+    def _pasted_files(self, clipboard, result):
+        try:
+            # Local files only: reading a web address here would load it from the network.
+            files = [f for f in clipboard.read_value_finish(result).get_files() if f.is_native()]
+        except GLib.Error:
+            files = []
+        room = MAX_IMAGES - len(self._files)
+        if not files:
+            clipboard.read_texture_async(None, self._pasted_picture)
+        elif room > 0:
+            _background(self._read_files, files[:room], len(files) > room)
+
+    def _pasted_picture(self, clipboard, result):
+        try:
+            texture = clipboard.read_texture_finish(result)
+        except GLib.Error:
+            texture = None
+        if texture is None:
+            self._status.set_text("The clipboard could not be read.")
+        else:
+            _background(self._read_picture, texture)
+
+    def _read_picture(self, texture):
+        """Background: a pasted picture becomes a PNG and passes the same checks as a file."""
+        found, error = [], ""
+        try:
+            if texture.get_width() * texture.get_height() > MAX_PIXELS:  # before using memory for the PNG
+                raise ImageError(MSG_BIG)
+            data = bytes(texture.save_to_png_bytes().get_data())
+            check_image(data)
+            found.append({"kind": "image", "name": "pasted.png", "data": data, "texture": _texture(data)})
+        except ImageError as exc:
+            error = str(exc)
+        GLib.idle_add(self._files_read, found, error)
 
     def _choose_files(self, *_):
         room = MAX_IMAGES - len(self._files)
