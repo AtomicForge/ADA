@@ -16,8 +16,8 @@ from ada.attach import to_request
 from ada.images import (MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PIXELS, MIME_TYPES, MSG_BIG, ImageError,  # isort: skip
                         check_image)
 from ada.render import parse as parse_markdown
-from ada.store import (MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MIN_PASSPHRASE, Store,  # isort: skip
-                       StoreError)
+from ada.store import (MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MAX_PROFILE_NAME, MIN_PASSPHRASE,  # isort: skip
+                       StoreError, create_profile, profile_files, unlock)
 from ada.memory import (MAX_BASE, SUMMARY_AT, allow_note_proposal, ordinary_facts, profile_edit,
                         suggest_base, summarize, update_base)
 from ada.detect import find_ollama, find_searxng  # isort: skip
@@ -140,22 +140,35 @@ def db_path():
 
 
 class UnlockPage(Gtk.Box):
-    """Ask for the passphrase (twice when the database is created)."""
+    """Ask for the passphrase: it opens the profile it belongs to. No profile is shown before that.
+    A new profile (the first one, or with add) needs the passphrase twice."""
 
-    def __init__(self, new, on_unlock):
+    def __init__(self, on_unlock, switch, add=False):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                          halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, width_request=320)
         self._on_unlock = on_unlock
+        self._folder = os.path.dirname(db_path())
+        first = not profile_files(self._folder)
+        new = first or add
         self.append(Gtk.Label(label="ADA", css_classes=["title-1"]))
         hint = (f"Choose a new passphrase (at least {MIN_PASSPHRASE} characters, ideally several random words). "
-                "Without it, your chats cannot be recovered." if new
+                + ("Each profile needs its own. " if add else "")
+                + "Without it, your chats cannot be recovered." if new
                 else "Enter your passphrase to unlock your chats.")
-        self.append(Gtk.Label(label=hint, wrap=True, justify=Gtk.Justification.CENTER))
+        self.append(Gtk.Label(label=hint, wrap=True, max_width_chars=40, justify=Gtk.Justification.CENTER))
+        self._name = None
+        if add:
+            self._name = Gtk.Entry(placeholder_text="Profile name", max_length=MAX_PROFILE_NAME)
+            self._name.connect("activate", self._go)
+            self.append(self._name)
         self._entry = self._password("Passphrase")
         self._again = self._password("Repeat passphrase") if new else None
-        self._error = Gtk.Label(wrap=True, css_classes=["error"])
+        self._error = Gtk.Label(wrap=True, max_width_chars=40, css_classes=["error"])
         self.append(self._error)
         self.append(_button(self._go, label="Create" if new else "Unlock", css_classes=["suggested-action"]))
+        if not first:
+            self.append(_button(lambda _: switch(not add), label="Back" if add else "New profile",
+                                css_classes=["flat"]))
 
     def _password(self, placeholder):
         entry = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text=placeholder)
@@ -164,7 +177,7 @@ class UnlockPage(Gtk.Box):
         return entry
 
     def focus_first(self):
-        self._entry.grab_focus()
+        (self._name or self._entry).grab_focus()
 
     def _go(self, *_):
         passphrase = self._entry.get_text()
@@ -172,7 +185,11 @@ class UnlockPage(Gtk.Box):
             self._error.set_text("The two entries do not match.")
             return
         try:
-            store = Store(db_path(), passphrase)
+            if self._again:
+                name = self._name.get_text() if self._name else ""
+                store = create_profile(self._folder, passphrase, name)
+            else:
+                store = unlock(self._folder, passphrase)
         except StoreError as exc:
             self._error.set_text(str(exc))
             return
@@ -230,6 +247,13 @@ def _preference(store, name):
     """Optional UI settings only. Connection and memory policies must handle errors explicitly."""
     try:
         return store.get_setting(name)
+    except StoreError:
+        return ""
+
+
+def _profile_name(store):
+    try:
+        return store.profile_name()
     except StoreError:
         return ""
 
@@ -1413,9 +1437,7 @@ class Window(Adw.ApplicationWindow):
         self._view.add_top_bar(self._header)
         _add_version(self._view)
         self.set_content(self._view)
-        page = UnlockPage(not os.path.exists(db_path()), self._unlocked)
-        self._view.set_content(page)
-        page.focus_first()
+        self._show_unlock()
         self.connect("close-request", self._on_close)
         keys = Gtk.EventControllerKey()  # sees keys that no focused widget used
         keys.connect("key-pressed", self._on_key)
@@ -1428,6 +1450,16 @@ class Window(Adw.ApplicationWindow):
         wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the chat scrolls
         wheel.connect("scroll", self._on_wheel)
         self.add_controller(wheel)
+
+    def _show_unlock(self, add=False):
+        page = UnlockPage(self._unlocked, self._show_unlock, add)
+        self._view.set_content(page)
+        page.focus_first()
+
+    def _lock(self):
+        """Close everything and start ADA again, so nothing of this profile stays in memory."""
+        self.get_application().restart = True
+        self.close()
 
     def _on_key(self, _controller, keyval, _code, state):
         if not self._store or self.get_visible_dialog() is not None:
@@ -1489,6 +1521,12 @@ class Window(Adw.ApplicationWindow):
         toggle.bind_property("active", self._split, "show-sidebar",
                              GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         self._header.pack_start(toggle)
+        self._header.pack_start(_button(lambda _: self._lock(), icon_name="system-lock-screen-symbolic",
+                                        tooltip_text="Lock or switch profile"))
+        # Only inside the window: the window title is also shown in the panel.
+        several = len(profile_files(os.path.dirname(db_path()))) > 1
+        name = _profile_name(store) or ("Default" if several else "")
+        self._header.set_title_widget(Adw.WindowTitle(title="ADA", subtitle=name))
         self._header.pack_end(_button(lambda _: MemoryDialog(store, self._chat).present(self), label="Memory"))
         self._header.pack_end(_button(lambda _: SettingsDialog(store, self._chat.reload).present(self),
                                       icon_name="preferences-system-symbolic", tooltip_text="Settings"))
@@ -1580,6 +1618,7 @@ class Window(Adw.ApplicationWindow):
 class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
+        self.restart = False  # set by Lock
         show = Gio.SimpleAction.new("show", None)  # clicking the notification brings the window up
         show.connect("activate", lambda *_: self.props.active_window and self.props.active_window.present())
         self.add_action(show)
@@ -1589,4 +1628,8 @@ class App(Adw.Application):
 
 
 def main():
-    return App().run(sys.argv)
+    app = App()
+    code = app.run(sys.argv)
+    if app.restart:  # Lock: a fresh process, with no passphrase, text or background job of before
+        os.execv(sys.executable, [sys.executable, "-m", "ada"])
+    return code

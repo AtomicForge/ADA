@@ -8,6 +8,8 @@ fall back to a plain, unencrypted SQLite file.
 import hashlib
 import json
 import os
+import re
+import secrets
 import threading
 import time
 from contextlib import contextmanager, suppress
@@ -33,6 +35,9 @@ MAX_SETTING = 500
 MAX_ATTACHMENTS = 4  # images and documents together, per message
 MAX_NAME = 100  # shown file name
 MAX_DOC_CHARS = 40_000  # extracted document text, all documents of one message together
+MAX_PROFILE_NAME = 40
+# One database per profile. The file names say nothing: the first one is ada.db, later ones are random.
+_PROFILE_FILE = re.compile(r"ada\.db|profile-[0-9a-f]{16}\.db")
 _SCHEMA_VERSION = 2
 
 _MSG_NO_CIPHER = "SQLCipher is missing or not active. ADA does not store anything unencrypted."
@@ -42,6 +47,8 @@ _MSG_FILE = "The database file cannot be created or protected. Check permissions
 _MSG_WRONG = "Wrong passphrase, or the file is not an ADA database."
 _MSG_CLOSED = "The database is closed."
 _MSG_BAD_DATA = "Invalid data."
+_MSG_NAME = f"Enter a profile name of at most {MAX_PROFILE_NAME} characters."
+_MSG_TAKEN = "This passphrase already opens a profile. Choose a different one."
 
 _SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -244,6 +251,15 @@ class Store:
             cur = conn.execute(sql, args)
             return (cur.fetchone() if one else cur.fetchall()), cur.lastrowid
 
+    def profile_name(self):
+        """The name of this profile, encrypted like everything else. Empty: the first profile."""
+        row, _ = self._run("SELECT value FROM meta WHERE key = 'profile:name'", one=True)
+        return row[0] if row else ""
+
+    def set_profile_name(self, name):
+        self._run("INSERT OR REPLACE INTO meta (key, value) VALUES ('profile:name', ?)",
+                  (_text(name, MAX_PROFILE_NAME),), write=True)
+
     def create_chat(self, title, model):
         now = time.time()
         _, chat_id = self._run("INSERT INTO chats (title, model, created, updated) VALUES (?, ?, ?, ?)",
@@ -386,3 +402,54 @@ class Store:
             args.extend(("setting:" + name, _text(value, MAX_SETTING, empty_ok=True)))
         placeholders = ", ".join(["(?, ?)"] * len(values))
         self._run("INSERT OR REPLACE INTO meta (key, value) VALUES " + placeholders, args, write=True)
+
+
+def profile_files(folder):
+    """The databases in the data folder. An empty file (an interrupted start) is no profile."""
+    try:
+        paths = [os.path.join(folder, n) for n in os.listdir(folder) if _PROFILE_FILE.fullmatch(n)]
+        return sorted(p for p in paths if os.path.isfile(p) and os.path.getsize(p))
+    except OSError:
+        raise StoreError(_MSG_FILE) from None
+
+
+def unlock(folder, passphrase):
+    """Open the profile that this passphrase belongs to. Nothing is listed or named without one."""
+    failure = StoreError(_MSG_WRONG)
+    for path in profile_files(folder):
+        try:
+            return Store(path, passphrase)
+        except StoreError as exc:  # another profile's file; a damaged one must not block the others
+            if str(exc) != _MSG_WRONG:
+                failure = exc
+    raise failure
+
+
+def create_profile(folder, passphrase, name=""):
+    """A new, separate database. Each profile needs its own passphrase, as it selects the profile."""
+    _check_passphrase(passphrase)
+    existing = profile_files(folder)
+    name = name.strip()
+    if (existing and not name) or len(name) > MAX_PROFILE_NAME or not name.isprintable():
+        raise StoreError(_MSG_NAME)
+    if existing:
+        try:
+            unlock(folder, passphrase).close()
+        except StoreError as exc:
+            if str(exc) != _MSG_WRONG:
+                raise  # a profile could not be checked: its passphrase might be this one
+        else:
+            raise StoreError(_MSG_TAKEN)
+    path = os.path.join(folder, "ada.db")
+    if path in existing:
+        path = os.path.join(folder, f"profile-{secrets.token_hex(8)}.db")
+    store = Store(path, passphrase)
+    if name:
+        try:
+            store.set_profile_name(name)
+        except StoreError:
+            store.close()
+            with suppress(OSError):
+                os.remove(path)
+            raise
+    return store

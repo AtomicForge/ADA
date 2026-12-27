@@ -22,6 +22,7 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
 - Chat list: new, rename, delete
 - **Encrypted storage** for chats, titles, memory and settings
+- **Profiles:** separate chats, memory and settings, each in its own encrypted database with its own passphrase. The passphrase alone opens its profile; no profile names are shown before that. Choose **New profile** on the unlock screen; the lock button locks ADA or switches profiles
 - **Memory** across normal chats with an editable profile, original notes and automatic summaries
 - Optional **web search** through your own SearXNG container: the local model proposes at most 2 short search terms, you check and edit them every time, and only those terms are sent, never your message
 - "Find automatically" for Ollama and SearXNG on localhost

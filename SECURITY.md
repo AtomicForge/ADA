@@ -6,8 +6,10 @@
 
 Chats, messages, chat titles, the memory text and settings stay **unreadable when the database file leaves your machine**, for example through backups, file sync or copying the file.
 
-- All content is stored in one SQLCipher 4 database with the SQLCipher defaults for key derivation and cipher. ADA never lowers them.
+- Each profile is one separate SQLCipher 4 database with the SQLCipher defaults for key derivation and cipher. ADA never lowers them.
 - The key is derived from a **passphrase that you type at every start** (at least 12 characters). It is not stored in a file, in the keyring or in settings. A wrong passphrase gives one generic error.
+- The passphrase selects the profile: ADA tries it on each database. Profile names are stored only inside the encrypted database, file names are `ada.db` or random. A passphrase that already opens a profile cannot be used for a new one.
+- The lock button closes the database and replaces the ADA process, so no passphrase, chat text or background request of one profile is carried into the next.
 - ADA refuses to run without SQLCipher. It never falls back to plain SQLite.
 - Temporary data stays in memory (`temp_store = MEMORY`), deleted data is overwritten (`secure_delete = ON`).
 - The data folder has mode `0700`, the database `0600`. Tests check that no file next to the database contains stored text.
@@ -15,10 +17,12 @@ Chats, messages, chat titles, the memory text and settings stay **unreadable whe
 
 ## What ADA does not protect
 
+- The number of profiles, their file sizes and when each was last changed are visible in the data folder
+- Profiles separate data inside ADA. They are no protection against someone who can delete the files, and your Ollama server sees the requests of all profiles
 - Malware running as your user on an unlocked machine
 - Memory forensics on a running app. Python cannot reliably wipe the passphrase from memory.
 - Someone who watches you type the passphrase
-- Access while the app is unlocked: there is no automatic lock
+- Access while the app is unlocked: the lock is manual, there is no automatic lock
 - A forgotten passphrase means lost data, by design
 
 ## Untrusted text
