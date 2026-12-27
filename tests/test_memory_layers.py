@@ -144,7 +144,7 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(json.loads(body["messages"][1]["content"]),
                          {"1": "The user likes coffee", "2": "The user likes tea"})
         with serve(say("- Location: Prague")) as (url, requests):
-            self.assertEqual(propose_memory(url, "test", ["I live in Prague"], profile=True), ["Location: Prague"])
+            self.assertEqual(propose_memory(url, "test", ["I live in Prague"]), ["Location: Prague"])
         self.assertIn("Field: Value", json.loads(requests[0][1])["messages"][0]["content"])
 
     def test_bad_group_preserves_its_originals_while_safe_group_is_compacted(self):
@@ -163,7 +163,7 @@ class SummaryTests(unittest.TestCase):
                 with self.assertRaises(OllamaError):
                     summarize(url, model, "User likes coffee", lambda _: None)
             with self.assertRaises(OllamaError):
-                propose_memory(url, "local", ["Update my location to Lyon"], profile=True)
+                propose_memory(url, "local", ["Update my location to Lyon"])
             self.assertEqual(len(requests), 2)
 
 

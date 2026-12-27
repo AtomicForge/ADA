@@ -9,6 +9,7 @@ Chats, messages, chat titles, the memory text and settings stay **unreadable whe
 - Each profile is one separate SQLCipher 4 database with the SQLCipher defaults for key derivation and cipher. ADA never lowers them.
 - The key is derived from a **passphrase that you type at every start** (at least 12 characters). It is not stored in a file, in the keyring or in settings. A wrong passphrase gives one generic error.
 - The passphrase selects the profile: ADA tries it on each database. Profile names are stored only inside the encrypted database, file names are `ada.db` or random. A passphrase that already opens a profile cannot be used for a new one.
+- Only the open profile can be deleted, after its passphrase is entered again. Its database file is removed; this is no secure erase, but the content stays encrypted. Backups are not touched.
 - The lock button closes the database and replaces the ADA process, so no passphrase, chat text or background request of one profile is carried into the next.
 - ADA refuses to run without SQLCipher. It never falls back to plain SQLite.
 - Temporary data stays in memory (`temp_store = MEMORY`), deleted data is overwritten (`secure_delete = ON`).
@@ -36,6 +37,8 @@ Model answers and web search results are treated as untrusted.
 
 ## Memory and privacy
 
+- The model can only propose memory changes. A saved note is replaced after you click **Replace**; merges from **Tidy up** are a draft until you press **Save**. New notes are still added automatically. Read what you accept: a model can propose wrong text.
+- For these proposals your Ollama server receives your newest message, Base Memory and saved notes (up to about 4,000 characters; all notes for **Tidy up**).
 - The profile, original notes and derived summary use the same SQLCipher database as chats. Deleting a chat leaves saved facts in Memory. Editing Memory does not erase the original chat messages or earlier backups.
 - Normal chat requests include the full profile and active notes, with up to three matching excerpts from older originals. Saved text is passed as user data. Model prompts and validation cannot rule out misinterpretation or prompt injection. Avoid saving secrets and review the contents periodically.
 - Automatic learning runs after a successful normal response. Direct profile changes use the newest text you typed. For some requests that name an existing field, ADA asks the model about that message alone. ADA requires one matching field and the exact new value in your message. Ambiguous or complex existing fields require manual review. Manual suggestions only change the editor draft until you save.

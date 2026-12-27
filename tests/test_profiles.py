@@ -102,6 +102,32 @@ class ProfileTests(Base):
         self.addCleanup(s.close)
         self.assertEqual(s.profile_name(), NAME)
 
+    def test_rename(self):
+        first = self.make()
+        first.set_profile_name("  Privat ")
+        self.assertEqual(first.profile_name(), "Privat")
+        for bad in ("", "  ", "x" * 41, "a\nb", None):
+            with self.subTest(bad=bad), self.assertRaises(StoreError):
+                first.set_profile_name(bad)
+        self.assertEqual(first.profile_name(), "Privat")
+
+    def test_delete_needs_the_passphrase_of_this_profile_and_removes_only_it(self):
+        first, second = self.make(), self.make(SECOND, NAME)
+        before = self.files()
+        for wrong in ("eine-falsche-passphrase", SECOND, ""):  # SECOND belongs to the other profile
+            with self.subTest(wrong=wrong), self.assertRaises(StoreError):
+                first.delete(wrong)
+        self.assertEqual(self.files(), before)
+        first.set_memory("still open and usable")
+        other = Path(second.path).read_bytes()
+        first.delete(PASS)
+        self.assertEqual(profile_files(self.folder), [second.path])
+        self.assertEqual(Path(second.path).read_bytes(), other)
+        with self.assertRaises(StoreError):
+            first.list_chats()
+        with self.assertRaises(StoreError):
+            unlock(self.folder, PASS)
+
     def test_a_database_from_an_older_version_is_the_first_profile(self):
         Store(self.path, PASS).close()  # exactly what 0.4.0 creates
         s = unlock(self.folder, PASS)

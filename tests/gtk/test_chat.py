@@ -298,7 +298,7 @@ class ChatTests(unittest.TestCase):
         dialog.present(self.window)
         dialog._pages.set_visible_child_name("base")
         dialog._on_suggest()
-        job, texts, profile = self.workers.call_args.kwargs["args"]
+        job, texts, profile = self.workers.call_args.kwargs["args"][:3]
         self.assertTrue(profile)
         self.assertEqual(texts, ["Ich bin 22"])
         dialog._pages.set_visible_child_name("notes")

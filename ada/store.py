@@ -30,7 +30,7 @@ MAX_MEMORY = MAX_NOTES
 ROLES = ("user", "assistant", "system")
 # Each HTTP approval is bound to the exact address saved with it.
 SETTINGS = ("ollama_url", "searxng_url", "ollama_http_ok", "searxng_http_ok",
-            "web_search", "auto_memory", "answer_length", "zoom", "answer_font")
+            "web_search", "auto_memory", "answer_length", "zoom", "answer_font", "default_model")
 MAX_SETTING = 500
 MAX_ATTACHMENTS = 4  # images and documents together, per message
 MAX_NAME = 100  # shown file name
@@ -173,6 +173,7 @@ class Store:
             raise StoreError(_MSG_NO_CIPHER)
         _check_passphrase(passphrase)
         path = os.fspath(path)
+        self.path = path
         try:
             exists = os.path.exists(path)
             new = not exists or os.path.getsize(path) == 0  # an empty file: a start that was interrupted
@@ -257,8 +258,21 @@ class Store:
         return row[0] if row else ""
 
     def set_profile_name(self, name):
-        self._run("INSERT OR REPLACE INTO meta (key, value) VALUES ('profile:name', ?)",
-                  (_text(name, MAX_PROFILE_NAME),), write=True)
+        name = name.strip() if isinstance(name, str) else ""
+        if not name or not name.isprintable() or len(name) > MAX_PROFILE_NAME:
+            raise StoreError(_MSG_NAME)
+        self._run("INSERT OR REPLACE INTO meta (key, value) VALUES ('profile:name', ?)", (name,), write=True)
+
+    def delete(self, passphrase):
+        """Remove this profile and nothing else, for good. Needs its passphrase once more."""
+        Store(self.path, passphrase).close()  # wrong passphrase: raises, nothing changes
+        self.close()
+        try:
+            for suffix in ("-journal", "-wal", "-shm", ""):
+                with suppress(FileNotFoundError):
+                    os.remove(self.path + suffix)
+        except OSError:
+            raise StoreError("The profile file could not be removed.") from None
 
     def create_chat(self, title, model):
         now = time.time()

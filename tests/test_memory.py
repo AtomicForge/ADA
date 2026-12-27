@@ -82,7 +82,7 @@ class ProposeMemoryTests(unittest.TestCase):
         data = json.loads(body)
         self.assertTrue(data["stream"])
         self.assertEqual([m["role"] for m in data["messages"]], ["system", "user"])
-        self.assertEqual(data["messages"][0]["content"], ollama._PROPOSAL_PROMPT)
+        self.assertEqual(data["messages"][0]["content"], ollama._PROFILE_PROMPT)
         self.assertEqual(data["messages"][1]["content"],
                          "Ich nutze USERMARK-A\n\nUnd USERMARK-B")
 
@@ -90,11 +90,10 @@ class ProposeMemoryTests(unittest.TestCase):
         with serve(say("- Mag ", "Podman\n- Zwe", "ites\nPlauderei")) as (url, _):
             self.assertEqual(propose_memory(url, "m", ["x"]), ["Mag Podman", "Zweites"])
 
-    def test_only_ordinary_notes_accept_complete_lines_from_an_oversized_reply(self):
+    def test_an_oversized_reply_is_not_used_partly(self):
         with serve(say("- Age: 22\n- Likes coffee\n")) as (url, _), mock.patch.object(
                 ollama, "MAX_PROPOSAL_ANSWER", 12):
-            self.assertEqual(propose_memory(url, "m", ["x"]), ["Age: 22"])
-            self.assertEqual(propose_memory(url, "m", ["x"], profile=True), [])
+            self.assertEqual(propose_memory(url, "m", ["x"]), [])
 
     def test_nothing_to_remember(self):
         with serve(say("NONE")) as (url, _):
@@ -119,9 +118,9 @@ class ProposeMemoryTests(unittest.TestCase):
 
     def test_long_input_is_cut(self):
         with serve(say("- x")) as (url, requests):
-            propose_memory(url, "m", ["a" * 10000])
+            propose_memory(url, "m", ["a" * 5000, "b" * 3000])
         sent = json.loads(requests[0][1])["messages"][1]["content"]
-        self.assertEqual(len(sent), ollama.MAX_PROPOSAL_INPUT)
+        self.assertEqual(sent, "b" * 3000)
 
     def test_endless_answer_is_cut_and_stops_quickly(self):
         def behavior(h):
@@ -138,8 +137,7 @@ class ProposeMemoryTests(unittest.TestCase):
                 facts = propose_memory(url, "m", ["x"])
                 elapsed = time.monotonic() - started
         self.assertLess(elapsed, 3.0)
-        self.assertEqual(facts[:3], ["fact 0", "fact 1", "fact 2"])
-        self.assertLessEqual(len(facts), 5)
+        self.assertEqual(facts, [])
 
     def test_server_errors_raise(self):
         with serve(lambda h: reply(h, 404, b'{"error": "model not found"}')) as (url, _):

@@ -18,8 +18,8 @@ from ada.images import (MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PIXELS, MIME_TYPES, MSG
 from ada.render import parse as parse_markdown
 from ada.store import (MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MAX_PROFILE_NAME, MIN_PASSPHRASE,  # isort: skip
                        StoreError, create_profile, profile_files, unlock)
-from ada.memory import (MAX_BASE, SUMMARY_AT, allow_note_proposal, ordinary_facts, profile_edit,
-                        suggest_base, summarize, update_base)
+from ada.memory import (MAX_BASE, SUMMARY_AT, add_entry, allow_note_proposal, ordinary_facts, profile_edit,
+                        propose_updates, replace_entries, suggest_base, summarize, tidy, update_base)
 from ada.detect import find_ollama, find_searxng  # isort: skip
 from ada.ollama import (DEFAULT_URL, FIRST_TOKEN_TIMEOUT, ChatStream, OllamaError, list_models,  # isort: skip
                         merge_facts, model_has_vision, needs_plaintext_warning, propose_memory,
@@ -224,7 +224,7 @@ textview.chat, textview.chat text { background: none; }
 .message-input textview, .message-input textview text { background: none; }
 """
 ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
-SERIF_FONTS = '"Source Serif 4", "Noto Serif", "DejaVu Serif", serif'  # free fonts; the first one installed is used
+SERIF_FONTS = '"PT Serif", "Noto Serif", "DejaVu Serif", serif'  # PT Serif comes with the Flatpak
 _zoom_css = None
 _chat_look = {"percent": 100, "serif": False}
 
@@ -385,6 +385,7 @@ class ChatPage(Gtk.Box):
         self._quote_text = ""  # a quoted part of an answer, sent with the next message
         self._files = []  # images for the next message: {"kind", "name", "data", "texture"}
         self._vision = {}  # (server, model) -> True if the model can read images
+        self._default_model = ""  # the setting as last read
         self._probing = set()
         self._viewing = False  # the big view of a picture is open or loading
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
@@ -434,6 +435,21 @@ class ChatPage(Gtk.Box):
         icon = Gtk.Image(icon_name="mail-reply-sender-symbolic", margin_start=12, css_classes=["dim-label"])
         self._quote_bar = _row(icon, self._quote_label, close, spacing=8, visible=False, css_classes=["card"])
         self.append(self._quote_bar)
+        self._changes = []  # [(saved entry, proposed entry)] waiting for the owner's decision
+        self._change_label = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
+        buttons = [_button(self._answer_change, action, label=label) for action, label in
+                   (("replace", "Replace"), ("add", "Keep both"), ("ignore", "Ignore"))]
+        buttons[0].add_css_class("suggested-action")
+        for button in buttons:
+            button.set_focusable(False)  # a stray Enter or Space must never change the memory
+        self._change_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False, css_classes=["card"])
+        for side in ("top", "start", "end"):
+            self._change_label.set_property("margin-" + side, 10)
+        # A long entry scrolls; the buttons stay on screen.
+        self._change_bar.append(Gtk.ScrolledWindow(child=self._change_label, propagate_natural_height=True,
+                                                   max_content_height=140, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self._change_bar.append(_row(*buttons, halign=Gtk.Align.END, margin_top=6, margin_bottom=8, margin_end=8))
+        self.append(self._change_bar)
         self._file_bar = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=MAX_IMAGES,
                                      column_spacing=6, row_spacing=6, halign=Gtk.Align.START, visible=False)
         self.append(self._file_bar)
@@ -478,7 +494,12 @@ class ChatPage(Gtk.Box):
         """A model list and its address belong together. Ignore outdated loads."""
         self._load_id += 1
         self._vision.clear()
-        self._wanted_model = self.model() or self._wanted_model
+        default = _preference(self._store, "default_model")
+        if self._chat_id is None and default and default != self._default_model:
+            self._wanted_model = default  # a new chat starts with it; saved chats keep their own model
+        else:
+            self._wanted_model = self.model() or self._wanted_model
+        self._default_model = default
         self._models.splice(0, self._models.get_n_items(), None)
         url = searx = ""
         self._address_error = ""
@@ -508,6 +529,10 @@ class ChatPage(Gtk.Box):
         return [split_quote(m["content"])[1] for m in self._store.get_messages(self._chat_id)
                 if m["role"] == "user"]
 
+    def model_names(self):
+        names = [self._models.get_string(i) for i in range(self._models.get_n_items())]
+        return names[1:] if self._choose_model else names  # without the "Choose…" line
+
     def model(self):
         if self._choose_model and self._dropdown.get_selected() == 0:
             return None
@@ -535,6 +560,36 @@ class ChatPage(Gtk.Box):
             self._summary_job.cancel()
             self._summary_job = None
         self._summary_attempt = None
+        self._changes = []
+        self._show_change()
+
+    def _show_change(self):
+        self._change_bar.set_visible(bool(self._changes))
+        if self._changes:
+            old, new = self._changes[0]
+            self._change_label.set_text(f"Update the memory?\nOld: {old}\nNew: {new}")
+
+    def _answer_change(self, _button, action):
+        """The only way an existing note gets changed: the owner's click."""
+        if not self._changes:
+            return
+        old, new = self._changes.pop(0)
+        if action != "ignore":
+            try:
+                current = self._store.get_memories()
+                notes = (replace_entries(current.notes, [old], new) if action == "replace"
+                         else add_entry(current.notes, new))
+                if notes is None:
+                    self._info.set_text("That entry has changed meanwhile. Nothing was replaced.")
+                else:
+                    self._store.save_memories(notes=notes, expected=current)
+                    self._info.set_text("Memory updated.")
+                    if action == "replace":  # a later question about the same entry now means the new one
+                        self._changes = [(new if o == old else o, n) for o, n in self._changes]
+            except StoreError as exc:
+                self._status.set_text(str(exc))
+        self._show_change()
+        self.maybe_summarize()
 
     def _cancel_jobs(self):
         self.stop()
@@ -561,7 +616,7 @@ class ChatPage(Gtk.Box):
         self._choose_model = bool(names and self._wanted_model and self._wanted_model not in names)
         if self._choose_model:
             names = ["Choose a local model…"] + names
-            error = "The previous model is unavailable. Choose a local model before sending."
+            error = "The model of this chat is unavailable. Choose a local model before sending."
         self._models.splice(0, self._models.get_n_items(), names)
         if self._wanted_model in names:
             self._dropdown.set_selected(names.index(self._wanted_model))
@@ -1062,6 +1117,7 @@ class ChatPage(Gtk.Box):
             self.maybe_summarize()
             return
         job = Request(turn.url, turn.model)
+        job.base = current.base
         if edit:
             self._profile_job = job
         self._memory_jobs.add(job)
@@ -1069,10 +1125,13 @@ class ChatPage(Gtk.Box):
 
     def _remember(self, job, text, known, edit):
         """Background: ask for facts in the owner's newest message only, then save new ones."""
-        facts = job.propose(propose_memory, [text], known=known, profile=edit is not None)
-        GLib.idle_add(self._remembered, job, facts or [], edit)
+        if edit:
+            facts, changes = job.propose(propose_memory, [text]), []
+        else:
+            facts, changes = job.propose(propose_updates, text, notes=known, base=job.base) or ([], [])
+        GLib.idle_add(self._remembered, job, facts or [], edit, changes)
 
-    def _remembered(self, job, facts, edit=None):
+    def _remembered(self, job, facts, edit=None, changes=()):
         if job not in self._memory_jobs:
             return
         self._memory_jobs.remove(job)
@@ -1092,6 +1151,10 @@ class ChatPage(Gtk.Box):
                 text, added = merge_facts(current.notes, ordinary_facts(current.base, facts), MAX_MEMORY)
                 if added:
                     self._store.save_memories(notes=text, expected=current)
+                for old, new in changes:
+                    if (old, new) not in self._changes and ordinary_facts(current.base, [new]):
+                        self._changes.append((old, new))
+                self._show_change()
         except StoreError as exc:
             self._status.set_text(str(exc))
             return
@@ -1211,7 +1274,8 @@ class MemoryDialog(Adw.Dialog):
         self._pages = Gtk.Stack(vexpand=True)
         self._add_page("notes", "Memory", self._buffer,
                        "All original notes. Start each fact with “- ”. With automatic updates on, ADA "
-                       f"summarizes older notes when the active text reaches {SUMMARY_AT:,} characters.", MAX_MEMORY)
+                       f"summarizes older notes when the active text reaches {SUMMARY_AT:,} characters. "
+                       "Tidy up proposes to merge repeated entries.", MAX_MEMORY)
         self._add_page("base", "Base Memory", self._base,
                        "Always included in normal chats and never summarized. Use one field per line, "
                        "e.g. “Location: London”. Clear statements about yourself can update these fields.", MAX_BASE)
@@ -1220,6 +1284,7 @@ class MemoryDialog(Adw.Dialog):
                        "in Memory to correct them, or discard the summary to use the originals again.")
         ready = self._original is not None
         self._suggest = _button(self._on_suggest, label="Suggest facts", sensitive=ready)
+        self._tidy_button = _button(self._on_tidy, label="Tidy up", sensitive=ready)
         self._discard = _button(self._on_discard, label="Discard summary", visible=False)
         self._pages.connect("notify::visible-child-name", self._page_changed)
         save = _button(self._on_save, label="Save", css_classes=["suggested-action"], sensitive=ready)
@@ -1227,8 +1292,10 @@ class MemoryDialog(Adw.Dialog):
                       margin_top=6, margin_bottom=12, margin_start=16, margin_end=16)
         box.append(Gtk.StackSwitcher(stack=self._pages, halign=Gtk.Align.CENTER))
         box.append(self._pages)
-        box.append(self._status)
-        box.append(_row(self._suggest, self._discard, save, halign=Gtk.Align.END))
+        # A long list of proposed changes scrolls instead of growing the dialog.
+        box.append(Gtk.ScrolledWindow(child=self._status, propagate_natural_height=True, max_content_height=110,
+                                      hscrollbar_policy=Gtk.PolicyType.NEVER))
+        box.append(_row(self._suggest, self._tidy_button, self._discard, save, halign=Gtk.Align.END))
         self.set_child(_toolbar(box))
         self.connect("closed", self._cancel_suggestion)
 
@@ -1252,6 +1319,7 @@ class MemoryDialog(Adw.Dialog):
         self._cancel_suggestion()
         show_summary = self._pages.get_visible_child_name() == "summary"
         self._suggest.set_visible(not show_summary)
+        self._tidy_button.set_visible(self._pages.get_visible_child_name() == "notes")
         self._discard.set_visible(bool(show_summary and self._original and self._original.summary
                                        and not self._discard_summary))
 
@@ -1260,7 +1328,11 @@ class MemoryDialog(Adw.Dialog):
             self._job.cancel()
             self._job = None
             self._status.set_text("")
-            self._suggest.set_sensitive(True)
+            self._enable_model_buttons(True)
+
+    def _enable_model_buttons(self, enabled):
+        self._suggest.set_sensitive(enabled)
+        self._tidy_button.set_sensitive(enabled)
 
     def _on_discard(self, *_):
         self._discard_summary = True
@@ -1301,22 +1373,26 @@ class MemoryDialog(Adw.Dialog):
             self._status.set_text("Write something in a normal chat first and choose a model.")
             return
         profile = self._pages.get_visible_child_name() == "base"
-        self._suggest.set_sensitive(False)
+        self._enable_model_buttons(False)
         self._status.set_text("The model is reading your messages …")
         self._suggested_from = self._text(self._base if profile else self._buffer)
         self._job = Request(self._chat.url(), model)
-        _background(self._propose, self._job, texts, profile)
+        _background(self._propose, self._job, texts, profile, self._suggested_from, self._text(self._base))
 
-    def _propose(self, job, texts, profile):
-        facts = job.propose(propose_memory, texts, profile=profile)
+    def _propose(self, job, texts, profile, notes, base):
+        if profile:
+            facts, changes = job.propose(propose_memory, texts), []
+        else:
+            found = job.propose(propose_updates, "\n\n".join(texts), notes=notes, base=base)
+            facts, changes = found or (None, [])
         error = "Could not suggest facts." if facts is None else ""
-        GLib.idle_add(self._proposed, job, facts or [], error, profile)
+        GLib.idle_add(self._proposed, job, facts or [], error, profile, changes)
 
-    def _proposed(self, job, facts, error, profile):
+    def _proposed(self, job, facts, error, profile, changes=()):
         if job is not self._job or job.cancelled():
             return
         self._job = None
-        self._suggest.set_sensitive(True)
+        self._enable_model_buttons(True)
         buffer = self._base if profile else self._buffer
         current = self._text(buffer)
         if current != self._suggested_from:
@@ -1324,26 +1400,77 @@ class MemoryDialog(Adw.Dialog):
             return
         if profile:
             text, added = suggest_base(current, facts)
-        else:
-            text, added = merge_facts(current, facts, MAX_MEMORY)
+        else:  # changes go into the draft only; nothing is stored before Save
+            text, changed = current, []
+            for old, new in changes:
+                replaced = replace_entries(text, [old], new)
+                if replaced is not None and len(replaced) <= MAX_MEMORY:
+                    text = replaced
+                    changed.append(f"{old} → {new}")
+            text, added = merge_facts(text, facts, MAX_MEMORY)
+            added = changed + added
         if added:
             buffer.set_text(text)
         self._status.set_text(error or (
             f"Review before saving: {' · '.join(added)}"
             if added else "No new suggestions."))
 
+    def _on_tidy(self, *_):
+        model = self._chat.model()
+        if not model:
+            self._status.set_text("Choose a model first.")
+            return
+        self._enable_model_buttons(False)
+        self._status.set_text("The model is looking for repeated entries …")
+        self._suggested_from = self._text(self._buffer)
+        self._job = Request(self._chat.url(), model)
+        _background(self._tidy, self._job, self._suggested_from)
+
+    def _tidy(self, job, notes):
+        GLib.idle_add(self._tidied, job, job.propose(tidy, notes))
+
+    def _tidied(self, job, merges):
+        if job is not self._job or job.cancelled():
+            return
+        self._job = None
+        self._enable_model_buttons(True)
+        if self._text(self._buffer) != self._suggested_from:
+            self._status.set_text("You edited this text. Tidy up again.")
+            return
+        text, done = self._suggested_from, []
+        for olds, new in merges or []:
+            replaced = replace_entries(text, olds, new)
+            if replaced is not None:
+                text = replaced
+                done.append(" + ".join(olds) + " → " + new)
+        if done:
+            self._buffer.set_text(text)
+            self._status.set_text("Review before saving:\n" + "\n".join(done))
+        else:
+            self._status.set_text("Could not tidy up." if merges is None else "No repeated entries found.")
+
 
 class SettingsDialog(Adw.Dialog):
     """Addresses of Ollama and SearXNG. An empty SearXNG address turns web search off."""
 
-    def __init__(self, store, on_saved):
+    def __init__(self, store, on_saved, window=None):
         super().__init__(title="Settings", content_width=460)
         self._store = store
         self._on_saved = on_saved
+        self._window = window
+        self._old_name = _profile_name(store)
+        self._name = Gtk.Entry(text=self._old_name, placeholder_text="Default", max_length=MAX_PROFILE_NAME)
         self._ollama = Gtk.Entry(text=store.get_setting("ollama_url") or DEFAULT_URL)
         self._searx = Gtk.Entry(text=store.get_setting("searxng_url"), placeholder_text="empty = no web search")
         self._font = Gtk.DropDown(model=Gtk.StringList.new(["Sans serif", "Serif"]),
                                   selected=0 if store.get_setting("answer_font") == "sans" else 1)
+        saved = _preference(store, "default_model")
+        names = window._chat.model_names() if window else []
+        if saved and saved not in names:
+            names.append(saved)  # not offered at the moment: saving must not lose it
+        self._model_names = ["", *names]
+        self._model = Gtk.DropDown(model=Gtk.StringList.new(["First in the list", *names]),
+                                   selected=self._model_names.index(saved))
         self._auto = Gtk.CheckButton(label="Update memory automatically",
                                      active=store.get_setting("auto_memory") != "0")
         self._status = Gtk.Label(xalign=0, wrap=True)
@@ -1351,20 +1478,40 @@ class SettingsDialog(Adw.Dialog):
         save = _button(self._on_save, label="Save", css_classes=["suggested-action"])
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                       margin_top=6, margin_bottom=12, margin_start=12, margin_end=12)
-        for label, entry in (("Ollama address", self._ollama), ("SearXNG address (web search)", self._searx),
-                             ("Font of the answers", self._font)):
+        for label, entry in (("Profile name", self._name), ("Ollama address", self._ollama), ("SearXNG address (web search)", self._searx),
+                             ("Default model for new chats", self._model), ("Font of the answers", self._font)):
             box.append(Gtk.Label(label=label, xalign=0))
             box.append(entry)
         box.append(self._auto)
         box.append(Gtk.Label(label="Your Ollama server receives the chat history and saved memory for every "
                                    "normal chat. Automatic updates add notes, refresh profile fields from clear "
-                                   "statements and summarize older notes.",
+                                   "statements and summarize older notes. ADA asks before it changes a note.",
                              xalign=0, wrap=True, css_classes=["dim-label"]))
         box.append(self._status)
-        box.append(_row(self._find, save, halign=Gtk.Align.END))
+        delete = _button(self._ask_delete, label="Delete profile…", css_classes=["destructive-action"],
+                         hexpand=True, halign=Gtk.Align.START, visible=window is not None)
+        box.append(_row(delete, self._find, save))
         toolbar = _toolbar(box)
         _add_version(toolbar)
         self.set_child(toolbar)
+
+    def _ask_delete(self, *_):
+        entry = Gtk.PasswordEntry(show_peek_icon=True, placeholder_text="Passphrase of this profile")
+        dialog = Adw.AlertDialog(heading="Delete this profile?",
+                                 body="Its chats, memory and settings are deleted permanently. "
+                                      "Other profiles are not touched. Earlier backups are kept.")
+        dialog.set_extra_child(entry)
+        _confirm(self, dialog, "delete", "Delete", self._delete_answer, entry, destructive=True)
+
+    def _delete_answer(self, _dialog, response, entry):
+        if response != "delete":
+            return
+        try:
+            self._store.delete(entry.get_text())
+        except StoreError as exc:
+            self._status.set_text(str(exc))
+            return
+        GLib.idle_add(self._window._lock)  # back to the unlock screen
 
     def _on_find(self, *_):
         self._find.set_sensitive(False)
@@ -1386,6 +1533,7 @@ class SettingsDialog(Adw.Dialog):
 
     def _on_save(self, *_):
         values = {"auto_memory": "1" if self._auto.get_active() else "0",
+                  "default_model": self._model_names[self._model.get_selected()],
                   "answer_font": "serif" if self._font.get_selected() == 1 else "sans"}
         warnings = []
         try:
@@ -1418,11 +1566,15 @@ class SettingsDialog(Adw.Dialog):
 
     def _save(self, values):
         try:
+            if self._name.get_text().strip() != self._old_name:
+                self._store.set_profile_name(self._name.get_text())
             self._store.set_settings(values)
         except StoreError as exc:
             self._status.set_text(str(exc))
             return
         _set_chat_look(serif=values["answer_font"] == "serif")
+        if self._window:
+            self._window.show_name()
         self._on_saved()
         self.close()
 
@@ -1451,6 +1603,12 @@ class Window(Adw.ApplicationWindow):
         wheel.connect("scroll", self._on_wheel)
         self.add_controller(wheel)
 
+    def show_name(self):
+        """The profile name, only inside the window: the window title is also shown in the panel."""
+        several = len(profile_files(os.path.dirname(db_path()))) > 1
+        name = _profile_name(self._store) or ("Default" if several else "")
+        self._header.set_title_widget(Adw.WindowTitle(title="ADA", subtitle=name))
+
     def _show_unlock(self, add=False):
         page = UnlockPage(self._unlocked, self._show_unlock, add)
         self._view.set_content(page)
@@ -1459,7 +1617,8 @@ class Window(Adw.ApplicationWindow):
     def _lock(self):
         """Close everything and start ADA again, so nothing of this profile stays in memory."""
         self.get_application().restart = True
-        self.close()
+        self._on_close()
+        self.destroy()  # not close(): an open dialog would only be closed in place of the window
 
     def _on_key(self, _controller, keyval, _code, state):
         if not self._store or self.get_visible_dialog() is not None:
@@ -1523,12 +1682,9 @@ class Window(Adw.ApplicationWindow):
         self._header.pack_start(toggle)
         self._header.pack_start(_button(lambda _: self._lock(), icon_name="system-lock-screen-symbolic",
                                         tooltip_text="Lock or switch profile"))
-        # Only inside the window: the window title is also shown in the panel.
-        several = len(profile_files(os.path.dirname(db_path()))) > 1
-        name = _profile_name(store) or ("Default" if several else "")
-        self._header.set_title_widget(Adw.WindowTitle(title="ADA", subtitle=name))
+        self.show_name()
         self._header.pack_end(_button(lambda _: MemoryDialog(store, self._chat).present(self), label="Memory"))
-        self._header.pack_end(_button(lambda _: SettingsDialog(store, self._chat.reload).present(self),
+        self._header.pack_end(_button(lambda _: SettingsDialog(store, self._chat.reload, self).present(self),
                                       icon_name="preferences-system-symbolic", tooltip_text="Settings"))
         new = _button(lambda _: self._open(), label="New chat",
                       margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)

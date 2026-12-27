@@ -18,11 +18,12 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 - **Text size:** hold `Ctrl` and turn the mouse wheel, or `Ctrl`+`+`, `Ctrl`+`-`, `Ctrl`+`0` (saved)
 - **Answer length:** Compact, Medium or Detailed
 - **Images:** attach up to 4 PNG, JPEG or WebP files (5 MB each) with the paperclip button or paste them with Ctrl+V, if the model can read images; click a picture to see it bigger
-- Answers use a serif font (Source Serif 4 if installed, otherwise another serif font); Settings can switch to sans serif
+- Answers use the serif font PT Serif (included in the Flatpak; from source it must be installed, otherwise another serif font is used); Settings can switch to sans serif
+- A default model for new chats can be chosen in Settings; saved chats keep their own model
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
 - Chat list: new, rename, delete
 - **Encrypted storage** for chats, titles, memory and settings
-- **Profiles:** separate chats, memory and settings, each in its own encrypted database with its own passphrase. The passphrase alone opens its profile; no profile names are shown before that. Choose **New profile** on the unlock screen; the lock button locks ADA or switches profiles
+- **Profiles:** separate chats, memory and settings, each in its own encrypted database with its own passphrase. The passphrase alone opens its profile; no profile names are shown before that. Choose **New profile** on the unlock screen; the lock button locks ADA or switches profiles; Settings renames or deletes the open profile (deleting asks for its passphrase again)
 - **Memory** across normal chats with an editable profile, original notes and automatic summaries
 - Optional **web search** through your own SearXNG container: the local model proposes at most 2 short search terms, you check and edit them every time, and only those terms are sent, never your message
 - "Find automatically" for Ollama and SearXNG on localhost
@@ -33,6 +34,8 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 ## Memory
 
 Open **Memory** in the sidebar. Both editable tabs support **Suggest facts** from your messages in the current chat. Review the draft, then press **Save** to apply it.
+
+With automatic updates on, ADA asks the model for lasting facts in your newest message and adds new notes. When a note should change (for example “the app xy is finished”), ADA shows the old and the new text and asks: **Replace**, **Keep both** or **Ignore**. A note is never changed without your click. **Tidy up** proposes to merge repeated notes; review the draft, then press **Save**. It compares notes in blocks of about 6,000 characters, and refuses merges that add words or lose numbers, names or a “not”. Both depend on what your model finds.
 
 - **Base Memory** holds up to 4,000 characters about you. ADA includes the full profile in normal chat requests and keeps it out of automatic summaries. Use one field per line, such as `Location: London` or `Alter: 30`. A message like “I now live in Madrid” or “Ich wohne jetzt in Madrid” can replace the existing location. To update a custom field, try “Mein Beruf ist jetzt Arzt” for a line named `Beruf`.
 - **Memory** holds the original notes. Write one fact per line, starting with `- `. With automatic updates enabled, ADA checks for 8,000 characters of active notes after completed turns and after you save changed notes. It asks your selected Ollama model to shorten older lines and keeps at least the last 1,500 characters intact. Subsequent summaries can include the previous summary. The encrypted originals stay editable up to a total of 200,000 characters.

@@ -40,6 +40,29 @@ modules:
         sha256: 368a77f1bc8f6a5b88a7b0774bcf681dc8127511948727a359223629efd9d634
         dest: sqlcipher3
 
+  # Font of the answers (SIL Open Font License), so that it is there on every computer.
+  - name: pt-serif
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t ${FLATPAK_DEST}/share/fonts/ptserif *.ttf
+      - install -Dm644 OFL.txt ${FLATPAK_DEST}/share/licenses/io.github.AtomicForge.Ada/OFL-PTSerif.txt
+    sources:
+      - type: file
+        url: https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/ptserif/PT_Serif-Web-Regular.ttf
+        sha256: a4951fade06ff8f09b7673aa81ffb65a8cd409e24d3289a6dc670bc4dda2557a
+      - type: file
+        url: https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/ptserif/PT_Serif-Web-Italic.ttf
+        sha256: f57e95ff9dc85691a3b2e193f2028db36f6663939a46c0fc4f286d618b80b7ce
+      - type: file
+        url: https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/ptserif/PT_Serif-Web-Bold.ttf
+        sha256: 038ba7336bd7ea14f12ad155bed51a4345cac5153275d521dec3ba04021c526e
+      - type: file
+        url: https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/ptserif/PT_Serif-Web-BoldItalic.ttf
+        sha256: f003788ba08981eb0988b3557a6f224a53dab49c20e283e8b74d5af3c466f8be
+      - type: file
+        url: https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/ptserif/OFL.txt
+        sha256: ddf311c28ddf5a5ad9747649837346b67bed9d356789c3072bb27dbce49e514d
+
   - name: ada
     buildsystem: simple
     build-commands:

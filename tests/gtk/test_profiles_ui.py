@@ -95,6 +95,35 @@ class ProfileUiTests(unittest.TestCase):
         with self.assertRaises(store.StoreError):
             work.list_chats()
 
+    def test_settings_rename_and_delete_the_open_profile(self):
+        first = store.create_profile(self.folder, FIRST)
+        first.close()
+        work = store.create_profile(self.folder, SECOND, "Work")
+        application = mock.Mock(restart=False)
+        window = app.Window()
+        self.addCleanup(window.destroy)
+        window._unlocked(work)
+        window.present()
+        dialog = app.SettingsDialog(work, mock.Mock(), window)
+        dialog.present(window)
+        dialog._name.set_text("School")
+        dialog._on_save()
+        self.assertEqual(window._header.get_title_widget().get_subtitle(), "School")
+
+        dialog = app.SettingsDialog(work, mock.Mock(), window)
+        dialog.present(window)
+        entry = app.Gtk.PasswordEntry()
+        entry.set_text(FIRST)  # not this profile's passphrase
+        dialog._delete_answer(None, "delete", entry)
+        dialog._delete_answer(None, "cancel", entry)
+        self.assertEqual(len(store.profile_files(self.folder)), 2)
+        entry.set_text(SECOND)
+        with mock.patch.object(window, "get_application", return_value=application), \
+                mock.patch.object(app.GLib, "idle_add", side_effect=lambda call: call()):
+            dialog._delete_answer(None, "delete", entry)
+        self.assertTrue(application.restart)
+        self.assertEqual(store.profile_files(self.folder), [os.path.join(self.folder, "ada.db")])
+
 
 if __name__ == "__main__":
     unittest.main()
