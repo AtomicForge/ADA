@@ -15,7 +15,7 @@ from pathlib import Path
 from ada.attach import to_request
 from ada.images import (MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PIXELS, MIME_TYPES, MSG_BIG, ImageError,  # isort: skip
                         check_image)
-from ada.render import parse as parse_markdown
+from ada.render import MAX_PARSE_LINE, parse as parse_markdown, parse_line as parse_markdown_line
 from ada.store import (MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MAX_PROFILE_NAME, MIN_PASSPHRASE,  # isort: skip
                        StoreError, create_profile, profile_files, unlock)
 from ada.memory import (MAX_BASE, SUMMARY_AT, add_entry, allow_note_proposal, ordinary_facts, profile_edit,
@@ -382,6 +382,7 @@ class ChatPage(Gtk.Box):
         self._choose_model = False
         self._closed = False
         self._answer = []
+        self._raw_answer_chars = 0
         self._quote_text = ""  # a quoted part of an answer, sent with the next message
         self._files = []  # images for the next message: {"kind", "name", "data", "texture"}
         self._vision = {}  # (server, model) -> True if the model can read images
@@ -393,6 +394,8 @@ class ChatPage(Gtk.Box):
         self._scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                           child=self._box)
         self._view, self._buffer = None, None  # the answer that is being written
+        self._stream_line, self._stream_in_code = "", False
+        self._stream_mark, self._stream_line_bounded = None, False
         if chat_id is not None:
             previews = []
             for m in store.list_messages(chat_id):
@@ -858,6 +861,10 @@ class ChatPage(Gtk.Box):
         # GTK measures the text later and does not always ask for the new height itself (last lines hidden).
         view.get_vadjustment().connect("notify::upper", lambda *_: GLib.idle_add(view.queue_resize))
         self._view, self._buffer = view, view.get_buffer()
+        self._stream_line, self._stream_in_code = "", False
+        self._raw_answer_chars = 0
+        self._stream_mark = self._buffer.create_mark(None, self._buffer.get_start_iter(), True)
+        self._stream_line_bounded = False
         _make_tags(self._buffer)
         self._attach_quote(view)
         self._box.append(view)
@@ -920,7 +927,12 @@ class ChatPage(Gtk.Box):
                     buffer.insert(end, piece)
             self._box.append(_button(self._copy, buffer, icon_name="edit-copy-symbolic", tooltip_text="Copy",
                                      halign=Gtk.Align.START, focus_on_click=False, css_classes=["flat"]))
+        if self._stream_mark is not None:
+            self._buffer.delete_mark(self._stream_mark)
         self._view, self._buffer = None, None
+        self._stream_mark = None
+        self._stream_line, self._stream_in_code = "", False
+        self._stream_line_bounded = False
 
     def _messages(self, turn, text, files=()):
         """Build the outgoing copy. Only normal chats touch history on disk or memory."""
@@ -1211,9 +1223,54 @@ class ChatPage(Gtk.Box):
         if not self._answer:
             self._info.set_text("")
         self._answer.append(piece)
-        self._buffer.insert(self._buffer.get_end_iter(), piece)
-        if self._buffer.get_char_count() > MAX_MESSAGE:
+        self._raw_answer_chars += len(piece)
+        self._stream_update(piece)
+        if self._raw_answer_chars > MAX_MESSAGE:
             self.stop("The answer was too long and was stopped. Only the beginning is saved.")
+
+    def _stream_update(self, piece):
+        """Keep completed lines, and re-render only the bounded current line."""
+        buffer = self._buffer
+        old_line = self._stream_line
+        combined = old_line + piece
+        while "\n" in combined:
+            line, combined = combined.split("\n", 1)
+            start = buffer.get_iter_at_mark(self._stream_mark)
+            end = buffer.get_end_iter()
+            if self._stream_line_bounded:
+                # The overlong prefix is already plain text; append only its new suffix.
+                buffer.insert(end, line[len(old_line):])
+            else:
+                buffer.delete(start, end)
+                pieces, self._stream_in_code = parse_markdown_line(line, self._stream_in_code)
+                for text, tag in pieces:
+                    end = buffer.get_end_iter()
+                    if tag:
+                        buffer.insert_with_tags_by_name(end, text, tag)
+                    else:
+                        buffer.insert(end, text)
+            if not line.strip().startswith("```"):
+                buffer.insert(buffer.get_end_iter(), "\n")
+            buffer.delete_mark(self._stream_mark)
+            self._stream_mark = buffer.create_mark(None, buffer.get_end_iter(), True)
+            old_line, self._stream_line_bounded = "", False
+        self._stream_line = combined
+        start = buffer.get_iter_at_mark(self._stream_mark)
+        end = buffer.get_end_iter()
+        if self._stream_line_bounded:
+            buffer.insert(end, combined[len(old_line):])
+        else:
+            buffer.delete(start, end)
+            if len(combined) > MAX_PARSE_LINE:
+                self._stream_line_bounded = True
+                buffer.insert(buffer.get_end_iter(), combined)
+            else:
+                for text, tag in parse_markdown_line(combined, self._stream_in_code, partial=True)[0]:
+                    end = buffer.get_end_iter()
+                    if tag:
+                        buffer.insert_with_tags_by_name(end, text, tag)
+                    else:
+                        buffer.insert(end, text)
 
     def _finished(self, turn, error):
         if turn is not self._turn:
