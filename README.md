@@ -18,6 +18,7 @@ ADA keeps your chats and a persistent cross-chat memory in an **encrypted databa
 - **Text size:** hold `Ctrl` and turn the mouse wheel, or `Ctrl`+`+`, `Ctrl`+`-`, `Ctrl`+`0` (saved)
 - **Answer length:** Compact, Medium or Detailed
 - **Images:** attach up to 4 PNG, JPEG or WebP files (5 MB each) with the paperclip button or paste them with Ctrl+V, if the model can read images; click a picture to see it bigger
+- **Documents:** attach `.txt` (UTF-8), `.docx` or `.odt` files (5 MB each) with the paperclip button; only their text is saved and sent, up to 40,000 characters per message. Headers, footers, comments and the footnotes of `.docx` files are not read. PDF is not supported. Long documents may not fit into the context size of your model, which can then ignore parts without telling you
 - Answers use the serif font PT Serif (included in the Flatpak; from source it must be installed, otherwise another serif font is used); Settings can switch to sans serif
 - A default model for new chats can be chosen in Settings; saved chats keep their own model
 - **Incognito chats:** not saved, no memory used, nothing added to the memory
@@ -116,7 +117,7 @@ The tests for networking, storage and rendering run without a display. For the a
 
 - A forgotten passphrase cannot be recovered. This is by design.
 - No passphrase change, no export, no automatic lock after inactivity.
-- No document upload yet (planned: `.docx` and `.odt`).
+- No PDF upload.
 - With web search on, the short search terms you confirm are sent to your SearXNG, which forwards them to its search engines, and the engines see your home IP address. Check the terms for personal details before you confirm. The proposal is an extra model call, so the answer starts later. ADA does not show the source URLs under the answer yet.
 - Models can cut an answer when their context window is small. There is no context-size setting yet.
 - Python cannot reliably wipe the passphrase or chat text from memory, so incognito chats are not protected against memory forensics.

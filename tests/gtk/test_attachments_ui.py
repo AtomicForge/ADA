@@ -199,10 +199,70 @@ class AttachmentUiTests(unittest.TestCase):
         self.pump()
         self.assertEqual(adjustment.get_value(), 0)
 
-    def test_paperclip_needs_a_model_that_can_see(self):
-        self.assertFalse(self.page._attach.get_sensitive())
+    def document(self, text="Secret plan in a document", name="plan.docx"):
+        return {"kind": "document", "name": name, "data": text.encode()}
+
+    def test_a_document_needs_no_vision_and_stays_out_of_memory_and_title(self):
         self.vision(value=False)
-        self.assertFalse(self.page._attach.get_sensitive())
+        self.page._files_read([self.document()], "")
+        self.page._entry.set_text("Summarize the attached file please")
+        self.page._send()
+        turn, messages, _ = self.workers.call_args.kwargs["args"]
+        self.assertIn('<<<DOCUMENT "plan.docx"\nSecret plan', messages[-1]["content"])
+        self.assertNotIn("images", messages[-1])
+        self.assertNotIn("Secret", turn.typed + turn.first_words)
+        self.assertNotIn("Secret", " ".join(self.page.user_texts()))
+        chat = self.page.chat_id
+        self.assertEqual(self.db.list_messages(chat)[0]["attachments"][0]["kind"], "document")
+        self.window._open(chat, "local")  # an old chat shows the name, not the text
+
+    def test_incognito_keeps_documents_only_in_memory(self):
+        self.window._open(incognito=True)
+        page = self.window._chat
+        page._models_loaded(page._load_id, ["local"], "")
+        page._files_read([self.document()], "")
+        page._entry.set_text("Private document")
+        page._send()
+        _, messages, _ = self.workers.call_args.kwargs["args"]
+        self.assertIn("Secret plan", messages[-1]["content"])
+        self.assertNotIn("images", messages[-1])
+        self.assertEqual(self.db.list_chats(), [])
+
+    def test_the_text_limit_counts_all_documents(self):
+        self.page._files_read([self.document("x" * 30000), self.document("y" * 30000), self.document("z")], "")
+        self.assertEqual(len(self.page._files), 2)
+        self.assertEqual(self.page._status.get_text(), app.MSG_LONG)
+
+    def test_documents_are_read_from_files(self):
+        paths = []
+        for name, data in (("a.TXT", b"Hello"), ("b.pdf", b"%PDF-1.7"), ("c.docx", b"no zip")):
+            paths.append(os.path.join(self.folder, name))
+            with open(paths[-1], "wb") as f:
+                f.write(data)
+        with mock.patch.object(app.GLib, "idle_add") as idle:
+            self.page._read_files([app.Gio.File.new_for_path(p) for p in paths[:2]], False)
+        found, error = idle.call_args.args[1:]
+        self.assertEqual(found, [{"kind": "document", "name": "a.TXT", "data": b"Hello"}])
+        self.assertEqual(error, app.MSG_PDF)
+        with mock.patch.object(app.GLib, "idle_add") as idle:
+            self.page._read_files([app.Gio.File.new_for_path(paths[2])], False)
+        self.assertEqual(idle.call_args.args[1], [])
+
+    def test_the_file_dialog_filter_uses_name_patterns_only(self):
+        for sees in (True, False):
+            self.vision(value=sees)
+            with mock.patch.object(app.Gtk, "FileDialog") as dialog:
+                self.page._choose_files()
+            _, rules = dialog.call_args.kwargs["default_filter"].to_gvariant().unpack()
+            self.assertEqual({kind for kind, _ in rules}, {0})  # 0: a name pattern, 1: a MIME type
+            patterns = " ".join(pattern for _, pattern in rules).lower()
+            for suffix in ("txt", "docx", "odt"):
+                self.assertIn("".join(f"[{c}{c}]" for c in suffix), patterns)
+            self.assertEqual("[pp][nn][gg]" in patterns, sees)
+
+    def test_paperclip_stays_usable_for_documents(self):
+        self.vision(value=False)
+        self.assertTrue(self.page._attach.get_sensitive())
         self.assertIn("cannot", self.page._attach.get_tooltip_text())
         self.vision(value=True)
         self.assertTrue(self.page._attach.get_sensitive())

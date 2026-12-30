@@ -50,6 +50,8 @@ Model answers and web search results are treated as untrusted.
 - Only PNG, JPEG and WebP images chosen in the file dialog or pasted with Ctrl+V are accepted (the clipboard is read only on Ctrl+V; a copied picture is stored as PNG, a copied web address is never loaded), checked by their first bytes, at most 5 MB and 4 per message. The Flatpak gets access to the chosen files only, through the file portal.
 - ADA stores them only inside the encrypted database. Deleting the chat deletes them.
 - Images of the newest message that has images are sent to your Ollama server, again with each follow-up, if the model can read them. They are not used for memory, chat titles or search terms.
+- Documents (`.txt`, `.docx`, `.odt`): ADA reads only the file with the text inside the archive, unpacks nothing to disk, limits sizes and refuses XML with a DTD. Only the extracted text is stored, encrypted. It is sent to your Ollama server with that message and every follow-up in the chat, marked as data. It is not used for memory, chat titles or search terms.
+- A document can contain instructions meant for the model, also in text you do not see (hidden or white text). The model has no tools, but its answer can be misleading.
 - Showing a picture decodes it with the image libraries of your system or the GNOME runtime. A flaw there could be triggered by a crafted file, so only attach files you trust.
 
 ## Network

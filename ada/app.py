@@ -13,10 +13,12 @@ from pathlib import Path
 # ada.store must be imported BEFORE gi: once GTK has loaded the system's plain
 # SQLite library, sqlcipher3 would silently use it and encrypt nothing.
 from ada.attach import to_request
-from ada.images import (MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PIXELS, MIME_TYPES, MSG_BIG, ImageError,  # isort: skip
+from ada.documents import (MAX_DOC_BYTES, MSG_LONG, MSG_PDF, SUFFIXES, DocumentError, extract_text,  # isort: skip
+                           MSG_BIG as MSG_DOC_BIG)
+from ada.images import (MAX_IMAGE_BYTES, MAX_PIXELS, MSG_BIG, ImageError,  # isort: skip
                         check_image)
 from ada.render import MAX_PARSE_LINE, parse as parse_markdown, parse_line as parse_markdown_line
-from ada.store import (MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MAX_PROFILE_NAME, MIN_PASSPHRASE,  # isort: skip
+from ada.store import (MAX_ATTACHMENTS, MAX_DOC_CHARS, MAX_MEMORY, MAX_MESSAGE, MAX_NAME, MAX_PROFILE_NAME, MIN_PASSPHRASE,  # isort: skip
                        StoreError, create_profile, profile_files, unlock)
 from ada.memory import (MAX_BASE, SUMMARY_AT, add_entry, allow_note_proposal, ordinary_facts, profile_edit,
                         propose_updates, replace_entries, suggest_base, summarize, tidy, update_base)
@@ -223,6 +225,7 @@ textview.chat, textview.chat text { background: none; }
 .message-input:disabled { opacity: 0.5; }
 .message-input textview, .message-input textview text { background: none; }
 """
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")  # for the file dialog; the content is checked
 ZOOM_STEPS = (80, 90, 100, 110, 125, 150, 175, 200)  # percent of the normal text size
 SERIF_FONTS = '"PT Serif", "Noto Serif", "DejaVu Serif", serif'  # PT Serif comes with the Flatpak
 _zoom_css = None
@@ -384,7 +387,7 @@ class ChatPage(Gtk.Box):
         self._answer = []
         self._raw_answer_chars = 0
         self._quote_text = ""  # a quoted part of an answer, sent with the next message
-        self._files = []  # images for the next message: {"kind", "name", "data", "texture"}
+        self._files = []  # images and documents for the next message: {"kind", "name", "data", "texture"}
         self._vision = {}  # (server, model) -> True if the model can read images
         self._default_model = ""  # the setting as last read
         self._probing = set()
@@ -453,11 +456,11 @@ class ChatPage(Gtk.Box):
                                                    max_content_height=140, hscrollbar_policy=Gtk.PolicyType.NEVER))
         self._change_bar.append(_row(*buttons, halign=Gtk.Align.END, margin_top=6, margin_bottom=8, margin_end=8))
         self.append(self._change_bar)
-        self._file_bar = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=MAX_IMAGES,
+        self._file_bar = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=MAX_ATTACHMENTS,
                                      column_spacing=6, row_spacing=6, halign=Gtk.Align.START, visible=False)
         self.append(self._file_bar)
-        self._attach = _button(self._choose_files, icon_name="mail-attachment-symbolic", sensitive=False,
-                               css_classes=["flat"], tooltip_text="Attach images")
+        self._attach = _button(self._choose_files, icon_name="mail-attachment-symbolic",
+                               css_classes=["flat"], tooltip_text="Attach images or documents")
         self._dropdown.connect("notify::selected", lambda *_: GLib.idle_add(self._check_vision))
         for widget in (self._dropdown, self._length, self._search, self._attach, self._button):
             widget.set_valign(Gtk.Align.END)  # they keep their height while the message field grows
@@ -647,10 +650,11 @@ class ChatPage(Gtk.Box):
 
     def _update_attach(self):
         state = self._vision.get((self._url, self.model()))
-        self._attach.set_sensitive(state is True and not self._busy and not self._closed)
+        self._attach.set_sensitive(not self._busy and not self._closed)
         self._attach.set_tooltip_text(
-            "Attach images" if state is True else
-            "This model cannot read images" if state is False else "Checking if the model can read images …")
+            "Attach images or documents" if state is True else
+            "Attach documents (this model cannot read images)" if state is False else
+            "Attach documents (checking if the model can read images …)")
 
     def _paste_images(self, clipboard):
         """Ctrl+V with a picture or copied files in the clipboard. False: paste as text."""
@@ -659,12 +663,12 @@ class ChatPage(Gtk.Box):
         if not files and (formats.contain_gtype(GObject.TYPE_STRING) or not (
                 formats.contain_gtype(Gdk.Texture) or formats.contain_gtype(Gdk.MemoryTexture))):
             return False
-        if self._vision.get((self._url, self.model())) is not True:
-            self._status.set_text("This model cannot read images.")
-        elif len(self._files) >= MAX_IMAGES:
-            self._status.set_text(f"At most {MAX_IMAGES} images per message.")
-        elif files:
+        if len(self._files) >= MAX_ATTACHMENTS:
+            self._status.set_text(f"At most {MAX_ATTACHMENTS} attachments per message.")
+        elif files:  # images or documents
             clipboard.read_value_async(Gdk.FileList, GLib.PRIORITY_DEFAULT, None, self._pasted_files)
+        elif self._vision.get((self._url, self.model())) is not True:
+            self._status.set_text("This model cannot read images.")
         else:
             clipboard.read_texture_async(None, self._pasted_picture)
         return True
@@ -675,7 +679,7 @@ class ChatPage(Gtk.Box):
             files = [f for f in clipboard.read_value_finish(result).get_files() if f.is_native()]
         except GLib.Error:
             files = []
-        room = MAX_IMAGES - len(self._files)
+        room = MAX_ATTACHMENTS - len(self._files)
         if not files:
             clipboard.read_texture_async(None, self._pasted_picture)
         elif room > 0:
@@ -705,16 +709,19 @@ class ChatPage(Gtk.Box):
         GLib.idle_add(self._files_read, found, error)
 
     def _choose_files(self, *_):
-        room = MAX_IMAGES - len(self._files)
+        room = MAX_ATTACHMENTS - len(self._files)
         if room <= 0:
-            self._status.set_text(f"At most {MAX_IMAGES} images per message.")
+            self._status.set_text(f"At most {MAX_ATTACHMENTS} attachments per message.")
             return
-        images = Gtk.FileFilter(name="Images (PNG, JPEG, WebP)")
-        for mime in MIME_TYPES:
-            images.add_mime_type(mime)
+        sees = self._vision.get((self._url, self.model())) is True
+        title = "Images and documents" if sees else "Documents"
+        allowed = Gtk.FileFilter(name=title)
+        # Suffixes only: the KDE file dialog cannot mix them with MIME types and would hide the documents.
+        for suffix in [*SUFFIXES, *(IMAGE_SUFFIXES if sees else ())]:
+            allowed.add_suffix(suffix[1:])
         filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(images)
-        dialog = Gtk.FileDialog(title="Attach images", filters=filters, default_filter=images)
+        filters.append(allowed)
+        dialog = Gtk.FileDialog(title="Attach " + title.lower(), filters=filters, default_filter=allowed)
         dialog.open_multiple(self.get_root(), None, self._chosen, room)
 
     def _chosen(self, dialog, result, room):
@@ -727,31 +734,45 @@ class ChatPage(Gtk.Box):
             _background(self._read_files, files, chosen.get_n_items() > room)
 
     def _read_files(self, files, too_many):
-        """Background: read, check and preview the chosen files. Only the checked bytes are kept."""
-        found, error = [], f"At most {MAX_IMAGES} images per message." if too_many else ""
+        """Background: read and check the chosen files. Only images and the text of documents are kept."""
+        found, error = [], f"At most {MAX_ATTACHMENTS} attachments per message." if too_many else ""
         for file in files:
+            basename = file.get_basename() or ""
+            suffix = os.path.splitext(basename)[1].lower()
+            document = suffix in SUFFIXES
+            name = "".join(c for c in basename if c.isprintable())[:MAX_NAME] or "file"
             try:
-                if file.query_info("standard::size", Gio.FileQueryInfoFlags.NONE, None).get_size() > MAX_IMAGE_BYTES:
-                    raise ImageError(MSG_BIG)
+                if suffix == ".pdf":
+                    raise DocumentError(MSG_PDF)
+                size = file.query_info("standard::size", Gio.FileQueryInfoFlags.NONE, None).get_size()
+                if size > (MAX_DOC_BYTES if document else MAX_IMAGE_BYTES):
+                    raise DocumentError(MSG_DOC_BIG if document else MSG_BIG)
                 data = bytes(file.load_contents(None)[1])
-                check_image(data)
-            except ImageError as exc:
+                if document:
+                    found.append({"kind": "document", "name": name, "data": extract_text(basename, data).encode()})
+                else:
+                    check_image(data)
+                    found.append({"kind": "image", "name": name, "data": data, "texture": _texture(data)})
+            except (ImageError, DocumentError) as exc:
                 error = str(exc)
-                continue
             except GLib.Error:
                 error = "A file could not be read."
-                continue
-            name = "".join(c for c in (file.get_basename() or "") if c.isprintable())[:MAX_NAME] or "image"
-            found.append({"kind": "image", "name": name, "data": data, "texture": _texture(data)})
         GLib.idle_add(self._files_read, found, error)
 
     def _files_read(self, found, error):
         if self._closed:
             return False
-        room = MAX_IMAGES - len(self._files)
-        self._files += found[:room]
+        for item in found:
+            if len(self._files) >= MAX_ATTACHMENTS:
+                error = error or f"At most {MAX_ATTACHMENTS} attachments per message."
+                break
+            texts = [f["data"].decode() for f in [*self._files, item] if f["kind"] == "document"]
+            if sum(map(len, texts)) > MAX_DOC_CHARS:
+                error = MSG_LONG
+                continue
+            self._files.append(item)
         self._show_files()
-        self._status.set_text(error or (f"At most {MAX_IMAGES} images per message." if len(found) > room else ""))
+        self._status.set_text(error)
         return False
 
     def _remove_file(self, item):
@@ -765,7 +786,9 @@ class ChatPage(Gtk.Box):
             close = _button(lambda _button, item=item: self._remove_file(item), icon_name="window-close-symbolic",
                             valign=Gtk.Align.CENTER, css_classes=["flat", "circular"], tooltip_text="Remove")
             name = Gtk.Label(label=item["name"], ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=14, xalign=0)
-            self._file_bar.append(_row(_thumb(48, item["texture"], lambda item=item: self._view_image(item)), name, close, spacing=8, css_classes=["card"]))
+            picture = (_thumb(48, item["texture"], lambda item=item: self._view_image(item)) if item["kind"] == "image"
+                       else Gtk.Image(icon_name="text-x-generic-symbolic", margin_start=8))
+            self._file_bar.append(_row(picture, name, close, spacing=8, css_classes=["card"]))
         self._file_bar.set_visible(bool(self._files))
 
     def _view_image(self, item):
@@ -832,7 +855,8 @@ class ChatPage(Gtk.Box):
         adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
 
     def _add_question(self, text, files=(), previews=None):
-        """The owner's message in a round bubble. A Label shows plain text only. files: the images,
+        """The owner's message in a round bubble. A Label shows plain text only. files: documents (shown
+        by name) and images,
         as {"texture"} (just attached) or {"id"} (saved: its picture is added to previews to load)."""
         quote, own = split_quote(text)
         bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
@@ -846,6 +870,11 @@ class ChatPage(Gtk.Box):
                 if previews is not None and "id" in item:
                     previews.append((box, item["id"]))
             bubble.append(grid)
+        for item in files:
+            if item.get("kind") == "document":
+                name = Gtk.Label(label=item["name"], ellipsize=Pango.EllipsizeMode.MIDDLE, xalign=0,
+                                 max_width_chars=40, use_markup=False)
+                bubble.append(_row(Gtk.Image(icon_name="text-x-generic-symbolic"), name, spacing=6))
         style = dict(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, xalign=0, max_width_chars=60, use_markup=False)
         if quote:
             bubble.append(Gtk.Label(label=quote, lines=3, ellipsize=Pango.EllipsizeMode.END,
@@ -942,8 +971,10 @@ class ChatPage(Gtk.Box):
         if hint:
             messages.append({"role": "system", "content": hint})
         if self._incognito:
-            self._history.append({"role": "user", "content": text, "images": [f["data"] for f in files],
-                                  "documents": []})
+            self._history.append({
+                "role": "user", "content": text,
+                "images": [f["data"] for f in files if f["kind"] == "image"],
+                "documents": [(f["name"], f["data"].decode()) for f in files if f["kind"] == "document"]})
             return messages + to_request(self._history, pictures)
 
         if self._chat_id is None:
@@ -967,9 +998,9 @@ class ChatPage(Gtk.Box):
                 self._status.set_text("Choose an available local model first.")
             return
         if self._files and not text:
-            self._status.set_text("Write a message to go with the images.")
+            self._status.set_text("Write a message to go with the attachments.")
             return
-        if self._files and self._vision.get((self._url, model)) is not True:
+        if any(f["kind"] == "image" for f in self._files) and self._vision.get((self._url, model)) is not True:
             self._status.set_text("This model cannot read images. Remove them or choose another model.")
             return
         turn = ChatTurn(self._url, model, text, self._searx_url if self._search.get_active() else "",
