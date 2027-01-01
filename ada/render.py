@@ -12,7 +12,7 @@ _INLINE = re.compile(
     r"|`(?P<code>[^`\n]+)`"                                   # `code`
     r"|(?<![\w*])\*(?!\s)(?P<italic>[^*\n]*?[^*\s])\*(?![\w*])"  # *italic*
 )
-_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_HEADING = re.compile(r"(#{1,6})[ \t]+([^ \t].*)")
 _BULLET = re.compile(r"^([ \t]*)[-*+][ \t]+(.*)$")
 
 
@@ -77,6 +77,17 @@ def _inline(line, partial=False):
         pieces.append((tail, None))
     return pieces
 
+def _heading(line):
+    # The old `$` expression accepted a final newline; preserve that for callers
+    # that pass a whole line rather than a line from split("\n").
+    candidate = line[:-1] if line.endswith("\n") else line
+    m = _HEADING.fullmatch(candidate)
+    if not m:
+        return None
+    title = m[2].rstrip(" \t").rstrip("#").rstrip(" \t")
+    return min(len(m[1]), 3), title or "#"
+
+
 def parse_line(line, in_code=False, partial=False):
     """Format one line; return (pieces, next_in_code). Used to update only a live line."""
     if line.strip().startswith("```"):
@@ -87,8 +98,8 @@ def parse_line(line, in_code=False, partial=False):
         return [(line, "codeblock")] if line else [], in_code
     if len(line) > MAX_PARSE_LINE:
         return [(line, None)] if line else [], in_code
-    if m := _HEADING.match(line):
-        return [(m.group(2), "h%d" % min(len(m.group(1)), 3))], in_code
+    if heading := _heading(line):
+        return [(heading[1], "h%d" % heading[0])], in_code
     if m := _BULLET.match(line):
         return [(m.group(1) + "• ", None), *_inline(m.group(2), partial)], in_code
     return _inline(line, partial), in_code
